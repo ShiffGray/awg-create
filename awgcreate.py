@@ -235,7 +235,7 @@ try:
     ip = ipaddress.ip_address(sys.argv[1])
     net = ipaddress.ip_network(sys.argv[2], strict=False)
     print(1 if ip == net.network_address else 0)
-except:
+except Exception:  # рев-77: не голый except (не перехватывать SystemExit/KeyboardInterrupt)
     print(0)
 PYEOF
 }
@@ -299,32 +299,32 @@ PYEOF
 
 # Расчёт всех параметров IPv4 подсети
 calc_ipv4_info() {
-    eval $(LOCAL_SUBNETS_IPV4="$LOCAL_SUBNETS_IPV4" LOCAL_SERVER_IP="$LOCAL_SERVER_IP" python3 <<'PYEOF'
+    eval "$(LOCAL_SUBNETS_IPV4="$LOCAL_SUBNETS_IPV4" LOCAL_SERVER_IP="$LOCAL_SERVER_IP" python3 <<'PYEOF'
 import ipaddress, os
 try:
     net = ipaddress.ip_network(os.environ['LOCAL_SUBNETS_IPV4'], strict=False)
     srv = ipaddress.ip_address(os.environ['LOCAL_SERVER_IP'])
     print(f'BROADCAST_ADDR="{net.broadcast_address}"')
     print(f'SERVER_ON_NETWORK={int(srv == net.network_address)}')
-except:
+except Exception:  # рев-77: не голый except
     print('BROADCAST_ADDR=""')
     print('SERVER_ON_NETWORK=0')
 PYEOF
-)
+)"
 }
 
 # Проверка статуса IPv6 подсети
 calc_ipv6_status() {
-    eval $(LOCAL_SUBNETS_IPV6="$LOCAL_SUBNETS_IPV6" LOCAL_SERVER_IP_IPV6="$LOCAL_SERVER_IP_IPV6" python3 <<'PYEOF'
+    eval "$(LOCAL_SUBNETS_IPV6="$LOCAL_SUBNETS_IPV6" LOCAL_SERVER_IP_IPV6="$LOCAL_SERVER_IP_IPV6" python3 <<'PYEOF'
 import ipaddress, os
 try:
     net = ipaddress.ip_network(os.environ['LOCAL_SUBNETS_IPV6'], strict=False)
     srv = ipaddress.ip_address(os.environ['LOCAL_SERVER_IP_IPV6'])
     print(f'SERVER_ON_NETWORK_IPV6={int(srv == net.network_address)}')
-except:
+except Exception:  # рев-77: не голый except
     print('SERVER_ON_NETWORK_IPV6=0')
 PYEOF
-)
+)"
 }
 
 # Валидация маски подсети для лимитов скорости
@@ -647,7 +647,7 @@ import ipaddress, os
 try:
     net = ipaddress.ip_network(os.environ.get('SUBNET_ARG', ''), strict=False)
     print(f'{net.num_addresses}:{net.prefixlen}')
-except:
+except Exception:  # рев-77: не голый except
     print('0:0')
 PYEOF
 }
@@ -755,11 +755,62 @@ else:
 PYEOF
 }
 
+# Рев-76: атомарная замена per-client набора квоты.
+# Раньше живой набор сначала очищался (ipset flush/destroy), и пока в него
+# заново добавлялись адреса, правило `-m set` не матчило → трафик квотных
+# клиентов падал в хвостовой DROP (короткая чёрная дыра при каждом обновлении).
+# Теперь новый набор собирается во временном и подменяется через `ipset swap`;
+# фоллбэк — прежняя очистка (с предупреждением), если swap недоступен.
+# $1=имя набора, $2=inet|inet6, $3=адреса через запятую
+quota_set_replace() {
+    local _set="$1" _fam="$2" _ips="$3" _tmp="$1_swap" _a
+    local -a _arr=()
+    IFS=',' read -ra _arr <<< "$_ips"
+    if ! ipset list -name 2>/dev/null | grep -qx "$_set"; then
+        ipset create "$_set" hash:net family "$_fam" 2>/dev/null || {
+            echo "⚠  ipset: не удалось создать $_set" >&2
+            return 1
+        }
+        for _a in "${_arr[@]}"; do
+            _a="${_a// /}"
+            [ -n "$_a" ] && ipset add "$_set" "$_a" 2>/dev/null || true
+        done
+        return 0
+    fi
+    ipset create "$_tmp" hash:net family "$_fam" 2>/dev/null \
+        || ipset flush "$_tmp" 2>/dev/null || true
+    for _a in "${_arr[@]}"; do
+        _a="${_a// /}"
+        [ -n "$_a" ] && ipset add "$_tmp" "$_a" 2>/dev/null || true
+    done
+    if ipset swap "$_tmp" "$_set" 2>/dev/null; then
+        ipset destroy "$_tmp" 2>/dev/null || true
+    else
+        echo "⚠  ipset: swap недоступен для $_set — обновляю с коротким окном" >&2
+        ipset flush "$_set" 2>/dev/null || true
+        for _a in "${_arr[@]}"; do
+            _a="${_a// /}"
+            [ -n "$_a" ] && ipset add "$_set" "$_a" 2>/dev/null || true
+        done
+        ipset destroy "$_tmp" 2>/dev/null || true
+    fi
+    return 0
+}
+
 # Парсинг подсети из .conf файла
 parse_conf_subnet() {
     python3 - "$1" <<'PYEOF'
 import ipaddress, sys
-print(ipaddress.ip_network(sys.argv[1], strict=False))
+# Рев-76: Address может быть списком (dual-stack: "10.1.0.1/24, fd00::1/120").
+for _part in sys.argv[1].split(','):
+    _part = _part.strip()
+    if not _part:
+        continue
+    try:
+        print(ipaddress.ip_network(_part, strict=False))
+        break
+    except ValueError:
+        continue
 PYEOF
 }
 
@@ -966,7 +1017,7 @@ quota_value_bytes() {
     # Входы > 2^63-1 (напр. 10000000t) НЕ выразимы в int64: насыщаем к максимуму
     # (строгая сторона — огромная квота, а не арифметический мусор/0; фикс
     # волны-2 аудита). Для bare-чисел сравниваем по длине строки.
-    local _v="$1" _n="" _dig _mul=1
+    local _v="$1" _dig _mul=1 _lim _n _nz
     case "$_v" in
       *[bB]) _dig="${_v%[bB]}" ;;
       *[kK]) _dig="${_v%[kK]}"; _mul=1024 ;;
@@ -982,15 +1033,24 @@ quota_value_bytes() {
     case "$_dig" in
       ''|*[!0-9]*) echo "0"; return 0 ;;
     esac
-    # насыщение: цифровая строка > 9223372036854775807 или результат > 2^63-1
-    if [ "${#_dig}" -gt 19 ] || { [ "${#_dig}" -eq 19 ] && [ "$_dig" \> "9223372036854775807" ]; }; then
+    # Рев-77: ведущие нули не значимы. Без этого «08g»/«010k» уходили в
+    # восьмеричную арифметику bash: «08» — ошибка, «010» — тихо 8 вместо 10.
+    _nz="${_dig#"${_dig%%[!0]*}"}"; _dig="${_nz:-0}"
+    # насыщение к 2^63-1: по длине и строковому сравнению (без ведущих нулей).
+    # Строковое сравнение намеренно: длина уже 19, поэтому порядок совпадает с числовым
+    # (числовой [ -gt ] на значениях выше 2^63-1 не работает).
+    # shellcheck disable=SC2071
+    if [ "${#_dig}" -gt 19 ] || { [ "${#_dig}" -eq 19 ] && [[ "$_dig" > "9223372036854775807" ]]; }; then
       echo "9223372036854775807"; return 0
     fi
-    if [ "$_mul" -eq 1 ]; then _n="$_dig"
-    else
-      _n=$(( _dig * _mul ))
-      [ "$_n" -lt 0 ] && _n="9223372036854775807"
+    # Рев-77: проверка ДО умножения. Раньше переполнение ловилось по знаку
+    # результата, но обёртка по модулю 2^64 даёт 0 или неверное положительное
+    # («17179869184g» → 0 = квота «ноль байт», клиент сразу блокируется).
+    _lim=$(( 9223372036854775807 / _mul ))
+    if [ "$_dig" -gt "$_lim" ]; then
+      echo "9223372036854775807"; return 0
     fi
+    _n=$(( _dig * _mul ))
     echo "${_n:-0}"
 }
 
@@ -999,16 +1059,24 @@ quota_throttle_bits() {
     # лимитов: "2m"=2 Мбит/с, "64k"=64 кбит/с, "100mbit"/"64kbit"; голое
     # число = бит/с). Суффикс "bit" снимается (фикс волны-2 аудита: раньше
     # "100mbit" молча превращался в 0 → строгий DROP вместо 100 Мбит/с).
-    local _v="$1" _n=""
+    local _v="$1" _n="" _d _mul=1 _lim
     _v="${_v%bit}"; _v="${_v%BIT}"
     case "$_v" in
-      *[kK]) _n=$(( ${_v%[kK]} * 1000 )) ;;
-      *[mM]) _n=$(( ${_v%[mM]} * 1000000 )) ;;
-      *[gG]) _n=$(( ${_v%[gG]} * 1000000000 )) ;;
-      *) _n="${_v:-0}" ;;
+      *[kK]) _d="${_v%[kK]}"; _mul=1000 ;;
+      *[mM]) _d="${_v%[mM]}"; _mul=1000000 ;;
+      *[gG]) _d="${_v%[gG]}"; _mul=1000000000 ;;
+      *) _d="${_v:-0}" ;;
     esac
-    case "$_n" in
+    case "$_d" in
       ''|*[!0-9]*) _n=0 ;;   # битые значения → 0 (строгий DROP; фикс волны-2)
+      *)
+        # рев-77: 10# — ведущий ноль не восьмеричный («010k» = 10 кбит/с, не 8);
+        # насыщение ДО умножения (обёртка 2^64 давала мусор на больших значениях)
+        _d=$((10#$_d))
+        _lim=$(( 9223372036854775807 / _mul ))
+        if [ "$_d" -gt "$_lim" ]; then _n="9223372036854775807"
+        else _n=$(( _d * _mul )); fi
+        ;;
     esac
     echo "${_n:-0}"
 }
@@ -2361,10 +2429,17 @@ ddos_rate_str() {
   case "$_unit" in
     ""|second|minute|hour|day)
       [[ "$_rate" =~ ^[0-9]+$ ]] || { echo "0"; return; }
+      _rate=$((10#$_rate))   # рев-77: «08» — не восьмеричное (иначе ошибка bash)
       echo "${_rate}/${_unit:-second}"
       ;;
     *)
       [[ "$_rate" =~ ^[0-9]+$ ]] && [[ "$_unit" =~ ^[0-9]+$ ]] || { echo "0"; return; }
+      # рев-77: ведущий ноль = восьмеричное в $(( )): «010/60» давал 8/minute вместо 10
+      _rate=$((10#$_rate)); _unit=$((10#$_unit))
+      # Рев-76: period=0 (опечатка «:100/0») давал деление на ноль — пустой
+      # rate уходил в iptables, правило отвергалось, а терминальный DROP
+      # оставался и блокировал порт. Возвращаем 0 (невалидный профиль).
+      [ "$_unit" -gt 0 ] || { echo "0"; return; }
       # Выбираем наименьшую единицу, где округлённый результат >= 1
       # Округление к ближайшему целому: (N + period/2) / period
       if [ $(((_rate + _unit / 2) / _unit)) -ge 1 ]; then
@@ -2390,6 +2465,10 @@ ddos_bw_str() {
   local _suf="${_val##*[0-9]}"
   # Валидация: число обязательно
   [[ "$_num" =~ ^[0-9]+$ ]] || { echo "0"; return; }
+  # рев-77: 10# — ведущий ноль не восьмеричный («08mbit» падал в bash);
+  # длина ограничена, чтобы умножение на 125000 (gbit) не переполнялось
+  [ "${#_num}" -le 12 ] || { echo "0"; return; }
+  _num=$((10#$_num))
   case "$_suf" in
     ""|mbit)
       echo "$((_num * 125))kb/s"
@@ -2830,7 +2909,9 @@ parse_ddos_entry() {
   # Валидация числовых полей (фикс аудита-T5): нечисловое значение (например
   # «300;touch /tmp/pwn» в ban-блоке) попадало в eval _ddos_exec → shell-инъекция.
   # Битое поле сбрасываем в «0» — соответствующий лимит просто не применяется.
-  for _qn in DDOS_RATE DDOS_EST_RATE DDOS_EST_BURST DDOS_CONNLIMIT DDOS_NEW_RATE \
+  # Рев-76: DDOS_BURST добавлен в числовой цикл (K3: он единственный из чисел
+  # DDoS не валидировался и уходил в eval _ddos_exec → shell-инъекция).
+  for _qn in DDOS_RATE DDOS_BURST DDOS_EST_RATE DDOS_EST_BURST DDOS_CONNLIMIT DDOS_NEW_RATE \
              DDOS_NEW_BURST \
              DDOS_EST_PACKETS DDOS_LENGTH_MIN DDOS_LENGTH_MAX \
              DDOS_BAN_HITS DDOS_BAN_SEC DDOS_REPLY_EST_RATE DDOS_REPLY_EST_BURST \
@@ -2850,6 +2931,11 @@ parse_ddos_entry() {
   # DDOS_IFACE — только простые символы (попадает в eval в --iface-опции)
   case "$DDOS_IFACE" in
     ''|*[!A-Za-z0-9_.\-]*) DDOS_IFACE="" ;;
+  esac
+  # DDOS_PROTO — только буквы и запятая (tcp/udp, "tcp,udp"); иначе сбрасываем,
+  # т.к. значение подставляется в eval-строку iptables.
+  case "$DDOS_PROTO" in
+    ''|*[!A-Za-z,]*) DDOS_PROTO="" ;;
   esac
 
   return 0
@@ -3102,14 +3188,32 @@ ddos_apply_rules() {
   # при наложении профилей против 10/10 без наложения).
   local _orig_dport_opt=""
   [ -n "$_ext_port" ] && _orig_dport_opt="-m conntrack --ctorigdstport $_ext_port"
-  # Хелпер: выполняет iptables с переменными _cmd/_chain/_proto/_dport/_iface_opt/_addr_args (eval раскрывает кавычки)
-  # Рев-38: ошибку больше не глушим — иначе правило молча терялось
-  # (именно так «исчезали» IPv6-правила, пока цепочка создавалась ниже).
+  # Хелпер: выполняет iptables с переменными _cmd/_chain/_proto/_dport/_iface_opt/_addr_args.
+  # Возвращает 0/1 (чтобы вызывающий знал, применено ли правило).
+  # Все подставляемые переменные валидируются выше (числа/iface/proto), поэтому
+  # eval получает только доверенные значения.
+  _ddos_acc_ok=0
   _ddos_exec() {
     local _err
     if ! _err=$(eval "$_cmd -t filter -A \"$_chain\" $_iface_opt -p \"$_proto\" --dport \"$_dport\" $_addr_args $_orig_dport_opt $1" 2>&1); then
       [ -n "$_err" ] && echo "⚠️  DDoS: правило не применено ($_cmd $_chain, порт $_dport): $_err" >&2
+      return 1
     fi
+    case "$1" in
+      *"-j ACCEPT"*)
+        # Рев-76 (проверено живьём): основанием для терминального DROP может быть
+        # только правило, разрешающее НОВОЕ соединение. ESTABLISHED/RELATED
+        # (в любом порядке), reply-ветки с connbytes и прочие ctstate-правила
+        # не считаем — иначе при отказе hashlimit (например, rate/0 на
+        # проброшенном порту) DROP ставился и порт превращался в чёрную дыру.
+        case "$1" in
+          *"--ctstate NEW"*) _ddos_acc_ok=$(( _ddos_acc_ok + 1 )) ;;
+          *"--ctstate"*|*"--connbytes"*) ;;
+          *) _ddos_acc_ok=$(( _ddos_acc_ok + 1 )) ;;
+        esac
+        ;;
+    esac
+    return 0
   }
   # Маска для connlimit: /32 для IPv4, /128 для IPv6
   local _mask=32
@@ -3197,13 +3301,20 @@ ddos_apply_rules() {
   if [ -n "$DDOS_RATE" ] && [ "$DDOS_RATE" != "0" ]; then
     _ddos_exec "-m conntrack --ctstate NEW -m hashlimit --hashlimit-name $_hashname --hashlimit-mode srcip,srcport --hashlimit-upto $(ddos_rate_str "$DDOS_RATE" "$DDOS_RATE_UNIT") --hashlimit-burst ${DDOS_BURST:-5} -j ACCEPT"
   fi
-  # DROP (с отслеживанием для бана)
-  if [ -n "$DDOS_BAN_HITS" ] && [ "$DDOS_BAN_HITS" != "0" ]; then
-    # С бананом — добавляем IP в recent и DROP
-    _ddos_exec "-m recent --name $_hashname_ban --set -j DROP"
+  # DROP (с отслеживанием для бана). Рев-76: терминальный DROP ставим только
+  # если хотя бы одно ACCEPT-правило реально применилось — иначе один сбой
+  # (rate=..., нет модуля xt_hashlimit, кривой параметр) превращал порт в
+  # чёрную дыру при «успешном» up.
+  if [ "${_ddos_acc_ok:-0}" -gt 0 ]; then
+    if [ -n "$DDOS_BAN_HITS" ] && [ "$DDOS_BAN_HITS" != "0" ]; then
+      # С бананом — добавляем IP в recent и DROP
+      _ddos_exec "-m recent --name $_hashname_ban --set -j DROP"
+    else
+      # Без бана — просто DROP
+      _ddos_exec "-j DROP"
+    fi
   else
-    # Без бана — просто DROP
-    _ddos_exec "-j DROP"
+    echo "⚠️  DDoS: ни одно ACCEPT-правило не применено — терминальный DROP не ставим (порт не блокируем), проверьте параметры профиля" >&2
   fi
 }
 
@@ -3233,6 +3344,27 @@ modprobe xt_recent 2>/dev/null || true
 
 # Включаем accounting для conntrack (нужен для connbytes)
 sysctl -w net.netfilter.nf_conntrack_acct=1 >/dev/null 2>&1 || true
+
+# Рев-77: дефолтная таблица conntrack мала на VPS — при DDoS короткими
+# соединениями на проброшенных портах она заполняется и НОВЫЕ СОЕДИНЕНИЯ
+# ВСЕХ сервисов начинают отбрасываться ещё до наших правил. Поднимаем
+# ТОЛЬКО вверх (идемпотентно, вниз не возвращаем — это безопасно),
+# размер ~320 Б на запись: 65536 ≈ 21 МБ, 262144 ≈ 84 МБ.
+_CT_MAX=/proc/sys/net/netfilter/nf_conntrack_max
+if [ -e "$_CT_MAX" ]; then
+  _ct_cur=$(cat "$_CT_MAX" 2>/dev/null || echo 0)
+  _ct_mem=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)
+  _ct_want=65536
+  [ "${_ct_mem:-0}" -ge 1024 ] && _ct_want=131072
+  [ "${_ct_mem:-0}" -ge 4096 ] && _ct_want=262144
+  if [ "${_ct_cur:-0}" -lt "$_ct_want" ]; then
+    if sysctl -w net.netfilter.nf_conntrack_max="$_ct_want" >/dev/null 2>&1; then
+      echo "🧰 conntrack: таблица поднята с ${_ct_cur:-?} до $_ct_want (RAM ${_ct_mem:-?} МБ)"
+    else
+      echo "⚠️  conntrack: не удалось поднять nf_conntrack_max (текущий ${_ct_cur:-?}) — при флуде возможен отказ в новых соединениях"
+    fi
+  fi
+fi
 
 # --- Включаем IP forwarding если выключен ---
 if [ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" = "1" ]; then
@@ -3409,18 +3541,19 @@ for warp in "${!ALL_WARP_INTERFACES[@]}"; do
     WARP_RUNNING=1
   fi
 
-  # Проверяем состояние WARP интерфейса и .ref файла
-  # Логика:
-  # 1. Нет интерфейса + Нет .ref → Запускаем интерфейс, создаём .ref=1
-  # 2. Нет интерфейса + Есть .ref → Запускаем интерфейс, пересоздаём .ref=1
-  # 3. Есть интерфейс + Есть .ref → Увеличиваем .ref += 1
-  # 4. Есть интерфейс + Нет .ref → Создаём .ref=1
+  # Рев-76: маркер «этот туннель уже учтён в ref». Без него повторный up
+  # (документированный способ применить правки) раздувал ref, и up+up+down
+  # оставлял WARP-интерфейс, rt_tables и ip rule навсегда.
+  WARP_MARK_FILE="$STATE_BASE_DIR/warp/${warp}.${TUN_SAFE}.mark"
+  _warp_live=0   # 1 = интерфейс реально работает (start ok или уже был запущен)
 
   if [ "$WARP_RUNNING" -eq 0 ] && [ ! -f "$WARP_REF_FILE" ]; then
     # Случай 1: Нет интерфейса + Нет .ref → Запускаем интерфейс, создаём .ref=1
     echo "🔧 Запуск WARP: $warp (интерфейс не активен, .ref не найден)"
     if awg-quick up "$SCRIPT_DIR/${warp}.conf" 2>>"$LOG_FILE" || awg-quick up "$warp" 2>>"$LOG_FILE"; then
       atomic_ref_update "$WARP_REF_FILE" "set" "1" >/dev/null
+      : > "$WARP_MARK_FILE" 2>/dev/null || true
+      _warp_live=1
       echo "✅ WARP $warp запущен (ref=1)"
     else
       echo "❌ Ошибка запуска $warp (баг 1.16: по имени ищется только /etc/amnezia/amneziawg/)"
@@ -3431,25 +3564,40 @@ for warp in "${!ALL_WARP_INTERFACES[@]}"; do
     echo "🔧 Перезапуск WARP: $warp (интерфейс не активен, ref=$ref_count)"
     if awg-quick up "$SCRIPT_DIR/${warp}.conf" 2>>"$LOG_FILE" || awg-quick up "$warp" 2>>"$LOG_FILE"; then
       atomic_ref_update "$WARP_REF_FILE" "set" "1" >/dev/null
+      : > "$WARP_MARK_FILE" 2>/dev/null || true
+      _warp_live=1
       echo "✅ WARP $warp перезапущен (ref=1)"
     else
       echo "❌ Ошибка запуска $warp (баг 1.16: по имени ищется только /etc/amnezia/amneziawg/)"
     fi
   elif [ "$WARP_RUNNING" -eq 1 ] && [ -f "$WARP_REF_FILE" ]; then
-    # Случай 3: Есть интерфейс + Есть .ref → Увеличиваем .ref += 1 (атомарно get+inc)
-    ref_info=$(atomic_ref_update "$WARP_REF_FILE" "get_inc")
-    ref_count="${ref_info%%:*}"
-    new_count="${ref_info##*:}"
-    echo "✅ WARP $warp уже запущен (ref=$ref_count → $new_count)"
+    # Случай 3: Есть интерфейс + Есть .ref.
+    # Рев-76: инкремент только если ЭТОТ туннель ещё не учтён (нет маркера).
+    if [ -f "$WARP_MARK_FILE" ]; then
+      ref_count=$(atomic_ref_update "$WARP_REF_FILE" "get")
+      echo "✅ WARP $warp уже запущен и учтён этим туннелем (ref=$ref_count)"
+    else
+      ref_info=$(atomic_ref_update "$WARP_REF_FILE" "get_inc")
+      ref_count="${ref_info%%:*}"
+      new_count="${ref_info##*:}"
+      : > "$WARP_MARK_FILE" 2>/dev/null || true
+      echo "✅ WARP $warp уже запущен (ref=$ref_count → $new_count)"
+    fi
+    _warp_live=1
   else
     # Случай 4: Есть интерфейс + Нет .ref → Создаём .ref=1
     echo "⚠️  WARP $warp уже запущен но .ref не найден — создаём .ref=1"
     atomic_ref_update "$WARP_REF_FILE" "set" "1" >/dev/null
+    : > "$WARP_MARK_FILE" 2>/dev/null || true
+    _warp_live=1
   fi
 
-  # ВАЖНО: Устанавливаем .active флаг
-  if [ -f "$WARP_REF_FILE" ]; then
+  # .active ставим только если интерфейс реально работает (рев-76: при провале
+  # awg-quick up .active создавался, и маршрутизация строилась на мёртвый туннель).
+  if [ "$_warp_live" -eq 1 ] && [ -f "$WARP_REF_FILE" ]; then
     touch "$WARP_ACTIVE_FILE"
+  else
+    rm -f "$WARP_ACTIVE_FILE" 2>/dev/null || true
   fi
 
   # Проверяем .active файл (надёжнее чем .ref из-за гонки)
@@ -3816,6 +3964,8 @@ for _de in "${PORT_FORWARDING_DDOS[@]}"; do
   [ -z "$DDOS_PROTO" ] && continue
   [[ ",${DDOS_PROTO}," != *,UDP,* ]] && continue
   echo "🛡️ Настройка DDoS защиты для основного порта (взрыв рукопожатия ~${_hs} пакетов)"
+  # Рев-77: снимаем «до-значения», чтобы честно сообщить о подъеме ставок ниже пола.
+  _orig_rate="$DDOS_RATE"; _orig_unit="$DDOS_RATE_UNIT"; _orig_burst="$DDOS_BURST"
   # Пол (проверено живьём 30.09): профильные лимиты меньше взрыва рукопожатия —
   # корзина выдыхается за 1-2 попытки, хвост взрыва (с init) уходит в финальный
   # DROP, и туннель не поднимается НИКОГДА (endpoint не обновляется, сервер
@@ -3839,6 +3989,13 @@ for _de in "${PORT_FORWARDING_DDOS[@]}"; do
   if [ -n "$DDOS_CONNLIMIT" ] && [ "$DDOS_CONNLIMIT" != "0" ] && [ "$DDOS_CONNLIMIT" -lt 500 ]; then
     DDOS_CONNLIMIT=500
   fi
+  # Рев-77: честность перед оператором — если ставка ниже пола рукопожатия и
+  # была поднята, показываем исходное значение вместо молчаливой замены.
+  _floor_eff=$(ddos_rate_str "$DDOS_RATE" "$DDOS_RATE_UNIT" | sed 's|/.*||')
+  _orig_eff=$(ddos_rate_str "${_orig_rate:-0}" "${_orig_unit:-second}" | sed 's|/.*||')
+  if [ -z "$_orig_eff" ] || [ "$_orig_eff" = "0" ] || [ "$_orig_eff" != "${_floor_eff:-0}" ]; then
+    echo "ℹ️  DDoS основного порта: rate поднят до ${_floor_eff:-$_min_rate}/сек (минимум для взрыва рукопожатия ~${_hs} пакетов; указано: ${_orig_rate:-0}/${_orig_unit:-second})"
+  fi
   if { [ -z "$DDOS_FAMILY" ] || [[ ",${DDOS_FAMILY}," == *,v4,* ]]; } && [ -n "$LOCAL_SUBNETS_IPV4" ]; then
     ddos_apply_rules "iptables" "$INPUT_CHAIN" "udp" "" "$PORT" ""
   fi
@@ -3851,7 +4008,9 @@ for _de in "${PORT_FORWARDING_DDOS[@]}"; do
 done
 # Разрешаем ICMP (пинг) из VPN подсети на сервер (IPv4)
 if [ -n "$LOCAL_SUBNETS_IPV4" ]; then
-  iptables -t filter -C "$INPUT_CHAIN" -s "$LOCAL_SUBNETS_IPV4" -p icmp -j ACCEPT 2>/dev/null || iptables -t filter -A "$INPUT_CHAIN" -s "$LOCAL_SUBNETS_IPV4" -p icmp -j ACCEPT 2>/dev/null || true
+  # Рев-76: -I в начало цепочки, иначе правило стоит ПОСЛЕ терминального DROP
+  # из DDoS-блока и недостижимо (пинг из туннеля не работал).
+  iptables -t filter -C "$INPUT_CHAIN" -s "$LOCAL_SUBNETS_IPV4" -p icmp -j ACCEPT 2>/dev/null || iptables -t filter -I "$INPUT_CHAIN" 1 -s "$LOCAL_SUBNETS_IPV4" -p icmp -j ACCEPT 2>/dev/null || true
 fi
 if [ -n "$LOCAL_SUBNETS_IPV4" ]; then
   iptables -C FORWARD -i "$TUN" -o "$IFACE" -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i "$TUN" -o "$IFACE" -j ACCEPT 2>/dev/null || true
@@ -3882,7 +4041,8 @@ fi
 # в цепочке и путал аудит. Оставлен один проход — в IPv4-блоке выше.
 # Разрешаем ICMPv6 (пинг) из VPN подсети на сервер (IPv6)
 if [ -n "$LOCAL_SUBNETS_IPV6" ]; then
-  ip6tables -t filter -C "$INPUT_CHAIN" -s "$LOCAL_SUBNETS_IPV6" -p icmpv6 -j ACCEPT 2>/dev/null || ip6tables -t filter -A "$INPUT_CHAIN" -s "$LOCAL_SUBNETS_IPV6" -p icmpv6 -j ACCEPT 2>/dev/null || true
+  # Рев-76: см. комментарий для IPv4 — insert в начало, а не append после DROP.
+  ip6tables -t filter -C "$INPUT_CHAIN" -s "$LOCAL_SUBNETS_IPV6" -p icmpv6 -j ACCEPT 2>/dev/null || ip6tables -t filter -I "$INPUT_CHAIN" 1 -s "$LOCAL_SUBNETS_IPV6" -p icmpv6 -j ACCEPT 2>/dev/null || true
 fi
 if [ -n "$LOCAL_SUBNETS_IPV6" ]; then
   ip6tables -C FORWARD -i "$TUN" -o "$IFACE" -j ACCEPT 2>/dev/null || ip6tables -I FORWARD 1 -i "$TUN" -o "$IFACE" -j ACCEPT 2>/dev/null || true
@@ -3992,6 +4152,17 @@ if [ -n "$LOCAL_SUBNETS_IPV4" ]; then
 fi
 if [ -n "$LOCAL_SUBNETS_IPV6" ]; then
   ip6tables -I FORWARD 1 -i "$TUN" -o "$TUN" -j DROP 2>/dev/null || true
+fi
+# Рев-76: DNAT-трафик проброшенных портов тоже идёт TUN->TUN; он обязан
+# проходить PORT_FORWARD_FILTER, а не умирать в межклиентском DROP. Держим
+# PF-цепочку ВЫШЕ изоляции (живой тест: без этого DNAT не работал вовсе).
+if iptables -C FORWARD -j "$PF_CHAIN_FILTER" 2>/dev/null; then
+  iptables -D FORWARD -j "$PF_CHAIN_FILTER" 2>/dev/null || true
+  iptables -I FORWARD 1 -j "$PF_CHAIN_FILTER" 2>/dev/null || true
+fi
+if ip6tables -C FORWARD -j "$PF_CHAIN_FILTER" 2>/dev/null; then
+  ip6tables -D FORWARD -j "$PF_CHAIN_FILTER" 2>/dev/null || true
+  ip6tables -I FORWARD 1 -j "$PF_CHAIN_FILTER" 2>/dev/null || true
 fi
 
 
@@ -4230,7 +4401,10 @@ for rule in "${LAN_ALLOW[@]}"; do
         if [ -f "$conf_file" ]; then
           conf_subnet=$(grep -E "^Address = " "$conf_file" 2>/dev/null | head -1 | cut -d'=' -f2 | tr -d ' ')
           if [ -n "$conf_subnet" ]; then
-            local tun_subnet_net=$(parse_conf_subnet "$conf_subnet")
+            # Рев-76: без `local` — это тело up.sh, не функция (`local` давал
+            # «can only be used in a function», и ветка INTERFACE_MAP из .conf
+            # была мертва).
+            tun_subnet_net=$(parse_conf_subnet "$conf_subnet")
             [ -n "$tun_subnet_net" ] && INTERFACE_MAP+=("$tun_name=$tun_subnet_net")
           fi
         fi
@@ -4240,7 +4414,8 @@ for rule in "${LAN_ALLOW[@]}"; do
 done
 
 # Удаляем дубликаты из INTERFACE_MAP
-INTERFACE_MAP_UNIQUE=($(printf '%s\n' "${INTERFACE_MAP[@]}" | sort -u))
+INTERFACE_MAP_UNIQUE=()
+while IFS= read -r _imu; do [ -n "$_imu" ] && INTERFACE_MAP_UNIQUE+=("$_imu"); done < <(printf '%s\n' "${INTERFACE_MAP[@]}" | sort -u)
 
 # Сохраняем параметры для down.sh: копируем awg0.sh + дописываем динамические
 mkdir -p "$TUNNELS_STATE_DIR" 2>/dev/null || true
@@ -4459,7 +4634,7 @@ if [ -n "$BC_RELAY_GROUPS" ]; then
 # Читает декапсулированные фреймы ДО маршрутизации (минимизирует зависимость
 # от netfilter/loopback-ограничений), фильтрует UDP с dst=broadcast/multicast от
 # источников групп LAN_ALLOW и рассылает копии участникам (IP_TRANSPARENT + SO_MARK).
-import ipaddress, os, signal, socket, struct, sys
+import ipaddress, os, signal, socket, struct, sys, time
 
 GROUPS = []  # (members4, srcs4, members6, srcs6)
 for part in os.environ.get("BC_RELAY_GROUPS", "").rstrip(";").split(";"):
@@ -4511,7 +4686,10 @@ def _log(*parts):
     сегменте это десятки-сотни МБ в сутки и лишний syscall в горячем пути.
     """
     _LOG_N["n"] += 1
-    if _LOG_N["n"] % 200 == 1:
+    # Рев-76: первые 5 событий печатаем всегда (раньше только 1-е и каждое
+    # 200-е — из-за общего счётчика RX6/TX6 после первого RX4 не логировались),
+    # дальше — каждое 200-е, чтобы не заливать лог.
+    if _LOG_N["n"] <= 5 or _LOG_N["n"] % 200 == 0:
         print(*parts, flush=True)
 
 
@@ -4532,7 +4710,7 @@ def send4(src_s, sport, dport, payload, members):
                 s.bind((src_s, 0))          # порт занят — отдаём ядру выбор
             s.sendto(payload, (m, dport))
             _log("TX4", src_s, sport, "->", m, dport)
-        except OSError as _e:
+        except Exception as _e:  # noqa: BLE001 — ошибка копии не должна убивать демон
             _log("TX4ERR", src_s, sport, "->", m, dport, "ERR", _e)
         finally:
             s.close()
@@ -4544,7 +4722,13 @@ def send6(src_s, sport, dport, payload, members):
             continue  # не эхом инициатору (фикс аудита)
         s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
         try:
-            s.setsockopt(socket.SOL_IPV6, socket.IPV6_TRANSPARENT, 1)
+            # Рев-76: в Python НЕТ констант SOL_IPV6/IPV6_TRANSPARENT (проверено
+            # на Debian 13 / Python 3.13: hasattr → False). Прежний код падал с
+            # AttributeError, который не ловился `except OSError` — IPv6-копии
+            # молча не отправлялись НИКОГДА. Значения Linux: SOL_IPV6=41,
+            # IPV6_TRANSPARENT=75.
+            s.setsockopt(getattr(socket, "SOL_IPV6", 41),
+                         getattr(socket, "IPV6_TRANSPARENT", 75), 1)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, RELAY_MARK)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
@@ -4553,7 +4737,7 @@ def send6(src_s, sport, dport, payload, members):
                 s.bind((src_s, 0))
             s.sendto(payload, (m, dport))
             _log("TX6", src_s, sport, "->", m, dport)
-        except OSError as _e:
+        except Exception as _e:  # noqa: BLE001 — ошибка копии не должна убивать демон
             _log("TX6ERR", src_s, sport, "->", m, dport, "ERR", _e)
         finally:
             s.close()
@@ -4582,6 +4766,7 @@ def main():
     # Рев-47: таймаут ставим ОДИН раз — раньше settimeout вызывался на каждый
     # пакет (лишний syscall в горячем пути).
     pkt.settimeout(0.4)
+    _err_n = 0
     while True:
         try:
             frame, _a = pkt.recvfrom(65535)
@@ -4593,7 +4778,9 @@ def main():
             # ENODEV при удалении интерфейса) — НЕ таймаут. Раньше она молча
             # съедалась: relay числился живым по pid-файлу, но не реплицировал
             # (и мог крутиться в hot-spin). Логируем и выходим после 3 подряд.
-            _err_n = globals().get("_err_n", 0) + 1
+            # Рев-76: счётчик локальный (раньше _err_n сбрасывалась в try и
+            # читалась через globals() — «3 подряд» было недостижимо).
+            _err_n += 1
             if _err_n >= 3:
                 print("SOCK_ERR", _e, flush=True)
                 sys.exit(1)
@@ -4678,7 +4865,7 @@ def main():
                 for _m4, _s4, m6, s6 in GROUPS:
                     if any(ipaddress.ip_address(src_s) in n for n in s6):
                         _log("RX6", src_s, sport, dst_s, dport)
-                        send6(src_s, dport, payload, m6)
+                        send6(src_s, sport, dport, payload, m6)
                         # Рев-47: НЕ прерываемся — при перекрывающихся LAN-группах
                         # участники последующих групп тоже должны получить копию
                         pass
@@ -5533,9 +5720,9 @@ if [ "${#TRAFFIC_QUOTAS[@]}" -gt 0 ]; then
     QUOTA_ENV_OK=0
   fi
   if [ "${QUOTA_ENV_OK:-1}" = "1" ]; then
-  for _qs in $(ipset list -name 2>/dev/null | grep -E "^Q_${TUN_SAFE}_|^QT_${TUN_SAFE}_" || true); do
-    ipset destroy "$_qs" 2>/dev/null || true
-  done
+  # Рев-76: НЕ сносим все наборы заранее — иначе до пересборки правил трафик
+  # квотных клиентов проваливается в хвостовой DROP. Живые наборы заменяются
+  # атомарно через quota_set_replace (swap), осиротевшие удаляются ниже по _QSETS.
   _QSETS=""
   while IFS='|' read -r _qname _qips; do
     [ -z "$_qips" ] && continue
@@ -5551,6 +5738,11 @@ if [ "${#TRAFFIC_QUOTAS[@]}" -gt 0 ]; then
         *)   [ -n "$_Q4" ] && _Q4="$_Q4,"; _Q4="$_Q4$_qa" ;;
       esac
     done
+    # Рев-76: блоки вычисляем ДО fallback-имени — раньше имя строилось из ещё
+    # не присвоенных _q4blk/_q6blk («nonenone» у первого, блок предыдущего у
+    # остальных), и квота переезжала между клиентами.
+    _q4blk="${_Q4%%[,]*}"
+    _q6blk="${_Q6%%[,]*}"
     # Рев-45: у [Peer] без комментария #_Name имя пустое — все «безымянные»
     # клиенты получали ОДИН набор/цепочки (второй делал ipset flush первого):
     # один не учитывался и не блокировался (обход квоты), другой получал чужой
@@ -5568,8 +5760,6 @@ if [ "${#TRAFFIC_QUOTAS[@]}" -gt 0 ]; then
     fi
     # План квоты КЛИЕНТА: ВСЕ совпавшие правила (НАЛОЖЕНИЕ периодов);
     # строка: "KEY MODE v4u v4d v6u v6d thrMode thrUp thrDown"
-    _q4blk="${_Q4%%[,]*}"
-    _q6blk="${_Q6%%[,]*}"
     _qplan=$(quota_client_plan "$_q4blk" "$_q6blk")
     _qany=0; _qv4=0; _qv6=0
     # СБРОС массива плана клиента: «declare -A _PL» сам по себе НЕ очищает
@@ -5607,23 +5797,14 @@ if [ "${#TRAFFIC_QUOTAS[@]}" -gt 0 ]; then
     _qset4=""; _qset6=""
     if [ "$_qany" = "1" ] && [ "$_qv4" = "1" ] && [ -n "$_Q4" ]; then
       _qset4="Q_${TUN_SAFE}_${_qsafe}_V4"
-      # Рев-45: проверяем результат — иначе сбой ipset/xt_set оставался
-# невидимым («квоты включены», а учёт не работает).
-if ! ipset create "$_qset4" hash:net family inet 2>/dev/null; then
-  ipset flush "$_qset4" 2>/dev/null || echo "⚠  ipset: не удалось создать/очистить $_qset4" >&2
-fi
-      IFS=',' read -ra _qa_arr <<< "$_Q4"; for _qa in "${_qa_arr[@]}"; do _qa="${_qa// /}"; [ -n "$_qa" ] && ipset add "$_qset4" "$_qa" 2>/dev/null || true; done
+      # Рев-76: атомарная замена (swap) — без окна «набор пуст».
+      quota_set_replace "$_qset4" inet "$_Q4" || true
       _QSETS="$_QSETS $_qset4"
       CL_BLOCK4["$_qset4"]="$_Q4"
     fi
     if [ "$_qany" = "1" ] && [ "$_qv6" = "1" ] && [ -n "$_Q6" ]; then
       _qset6="Q_${TUN_SAFE}_${_qsafe}_V6"
-      # Рев-45: проверяем результат — иначе сбой ipset/xt_set оставался
-# невидимым («квоты включены», а учёт не работает).
-if ! ipset create "$_qset6" hash:net family inet6 2>/dev/null; then
-  ipset flush "$_qset6" 2>/dev/null || echo "⚠  ipset: не удалось создать/очистить $_qset6" >&2
-fi
-      IFS=',' read -ra _qa_arr <<< "$_Q6"; for _qa in "${_qa_arr[@]}"; do _qa="${_qa// /}"; [ -n "$_qa" ] && ipset add "$_qset6" "$_qa" 2>/dev/null || true; done
+      quota_set_replace "$_qset6" inet6 "$_Q6" || true
       _QSETS="$_QSETS $_qset6"
       CL_BLOCK6["$_qset6"]="$_Q6"
     fi
@@ -5856,10 +6037,9 @@ if [ ! -f "$SERVER_CONF_FILE" ]; then
   echo "❌ quota_update: серверный конфиг не найден ($SERVER_CONF_FILE) — квоты не пересозданы (безопасная остановка)" >&2
   exit 1
 fi
-# per-клиентские наборы ipset (как в up.sh): пересоздаём — адреса клиентов могли измениться
-for _qs in $(ipset list -name 2>/dev/null | grep -E "^Q_${TUN_SAFE}_" || true); do
-  ipset destroy "$_qs" 2>/dev/null || true
-done
+# per-клиентские наборы ipset (как в up.sh). Рев-76: не сносим все заранее —
+# живые наборы заменяются атомарно (quota_set_replace/swap), а осиротевшие
+# удаляются ниже по _QSETS. Иначе квотные клиенты получали чёрную дыру.
 declare -A QUOTA_PAIR
 declare -A CL_BLOCK4 CL_BLOCK6   # набор → адреса клиента (план по набору)
 declare -A THR_MAP THR_UP THR_DOWN THR_PERIOD # (набор|период)→tm|tu|td; набор→min; набор|период→вооружён
@@ -5876,6 +6056,9 @@ while IFS='|' read -r _qname _qips; do
       *)   [ -n "$_Q4" ] && _Q4="$_Q4,"; _Q4="$_Q4$_qa" ;;
     esac
   done
+  # Рев-76: блоки — до fallback-имени (см. up.sh: иначе имя «nonenone»/чужой блок).
+  _q4blk="${_Q4%%[,]*}"
+  _q6blk="${_Q6%%[,]*}"
   # Рев-45: у [Peer] без комментария #_Name имя пустое — все «безымянные»
   # клиенты получали ОДИН набор/цепочки (второй делал ipset flush первого):
   # один не учитывался и не блокировался (обход квоты), другой получал чужой
@@ -5893,8 +6076,6 @@ while IFS='|' read -r _qname _qips; do
   fi
   # План квоты клиента: ВСЕ совпавшие правила (НАЛОЖЕНИЕ периодов).
   # Каждая строка: KEY MODE v4u v4d v6u v6d thrMode thrUp thrDown; N — нет квоты.
-  _q4blk="${_Q4%%[,]*}"
-  _q6blk="${_Q6%%[,]*}"
   _qplan=$(quota_client_plan "$_q4blk" "$_q6blk")
   _qany=0; _qv4=0; _qv6=0
   # Сброс плана клиента (как в up): declare -A без (=) не чистит массив.
@@ -5923,23 +6104,14 @@ while IFS='|' read -r _qname _qips; do
     _qset4=""; _qset6=""
     if [ "$_qv4" = "1" ] && [ -n "$_Q4" ]; then
       _qset4="Q_${TUN_SAFE}_${_qsafe}_V4"
-      # Рев-45: проверяем результат — иначе сбой ipset/xt_set оставался
-# невидимым («квоты включены», а учёт не работает).
-if ! ipset create "$_qset4" hash:net family inet 2>/dev/null; then
-  ipset flush "$_qset4" 2>/dev/null || echo "⚠  ipset: не удалось создать/очистить $_qset4" >&2
-fi
-      IFS=',' read -ra _qa_arr <<< "$_Q4"; for _qa in "${_qa_arr[@]}"; do _qa="${_qa// /}"; [ -n "$_qa" ] && ipset add "$_qset4" "$_qa" 2>/dev/null || true; done
+      # Рев-76: атомарная замена (swap) — без окна «набор пуст».
+      quota_set_replace "$_qset4" inet "$_Q4" || true
       _QSETS="$_QSETS $_qset4"
       CL_BLOCK4["$_qset4"]="$_Q4"
     fi
     if [ "$_qv6" = "1" ] && [ -n "$_Q6" ]; then
       _qset6="Q_${TUN_SAFE}_${_qsafe}_V6"
-      # Рев-45: проверяем результат — иначе сбой ipset/xt_set оставался
-# невидимым («квоты включены», а учёт не работает).
-if ! ipset create "$_qset6" hash:net family inet6 2>/dev/null; then
-  ipset flush "$_qset6" 2>/dev/null || echo "⚠  ipset: не удалось создать/очистить $_qset6" >&2
-fi
-      IFS=',' read -ra _qa_arr <<< "$_Q6"; for _qa in "${_qa_arr[@]}"; do _qa="${_qa// /}"; [ -n "$_qa" ] && ipset add "$_qset6" "$_qa" 2>/dev/null || true; done
+      quota_set_replace "$_qset6" inet6 "$_Q6" || true
       _QSETS="$_QSETS $_qset6"
       CL_BLOCK6["$_qset6"]="$_Q6"
     fi
@@ -6510,6 +6682,9 @@ fi
   # Счётчик сбоев применения tc (фикс: «✅ Лимиты настроены» печаталось даже
   # когда не встало ни одно правило — «Cannot find device» × N и exit 0).
   TC_FAIL_COUNT=0
+  # Рев-76: сколько фильтров поставлено ИМЕННО в этом прогоне (для честного
+  # итога; раньше считались все строки tc filter show, включая старые).
+  _TC_FILT_TOTAL=0
   _tc_fail() { TC_FAIL_COUNT=$((TC_FAIL_COUNT + 1)); echo "⚠️ tc filter" >&2; }
 
   # Все tc-команды правил собираются в два batch-файла и применяются одним
@@ -6520,7 +6695,7 @@ fi
   _TC_BATCH_C="$(mktemp "${TMPDIR:-/tmp}/awgtc_c.XXXXXX")"
   _TC_BATCH_F="$(mktemp "${TMPDIR:-/tmp}/awgtc_f.XXXXXX")"
   _tc_b_cls() { printf '%s\n' "$*" >> "$_TC_BATCH_C"; }
-  _tc_b_flt() { printf '%s\n' "$*" >> "$_TC_BATCH_F"; }
+  _tc_b_flt() { _TC_FILT_TOTAL=$((_TC_FILT_TOTAL + 1)); printf '%s\n' "$*" >> "$_TC_BATCH_F"; }
   _tc_b_flush() {
     if [ -s "$_TC_BATCH_C" ]; then
       tc -force -batch "$_TC_BATCH_C" >/dev/null 2>&1
@@ -6671,7 +6846,10 @@ fi
     # ifb_<tun>_mix, в MIX — нет _out/_in. Раньше блок всё равно пытался вешать
     # на них root-фильтры, и в лог шли «Cannot find device» + «Ошибка root
     # filter» ×4 при полностью верном конфиге (читается как сбой). Пропускаем.
-    [ -e "/sys/class/net/$_ifb" ] || return 0
+    # Рев-77: /sys/class/net НЕ неймспейсится без mount ns (голый `unshare -n`
+    # видит sysfs исходного netns) — прежний guard молча пропускал root-фильтры
+    # и отключал шейпинг. Fallback на ip link: устройство проверяем в СВОЁМ netns.
+    [ -e "/sys/class/net/$_ifb" ] || ip link show "$_ifb" >/dev/null 2>&1 || return 0
 
     if [ -z "$_subnets" ]; then
       return
@@ -6715,7 +6893,12 @@ fi
     local _next_major=$_major
 
     # Создаём мост (класс с лимитом BRIDGE_RATE) - child класса 1:1
-    tc class add dev "$_ifb" parent 1:1 classid 1:${_next_major} htb rate "$BRIDGE_RATE" ceil "$BRIDGE_RATE" quantum "$QUANT" 2>/dev/null || true
+    # Рев-78: узел иерархии — ВЕРХНИЙ класс (parent 1:), а не child мост-класса
+    # 1:1. В HTB ceil ребёнка не может превышать ceil родителя, поэтому прежняя
+    # вложенность молча задавливала ставки SUBNETS_LIMITS ставкой BRIDGE
+    # (замер: правило :100 при мосте 20mbit давало ~14Mbit вместо ~90Mbit).
+    # Семантика по README: BRIDGE — только для трафика ВНЕ правил.
+    tc class add dev "$_ifb" parent 1: classid 1:${_next_major} htb rate 10gbit ceil 10gbit quantum "$QUANT" 2>/dev/null || true
     tc qdisc add dev "$_ifb" parent 1:${_next_major} handle ${_next_major}: htb default 1 2>/dev/null || true
     # «Мусорный» default-класс (minor 1): непокрытый трафик иерархии идёт сюда
     # (rate BRIDGE — фактически без лимита), а не в класс первого клиента.
@@ -7308,11 +7491,11 @@ fi
     # предупреждение (одно правило не должно ронять туннель), а «не встало ни
     # одного» — структурный отказ: ошибка + ненулевой код, чтобы awg-quick
     # откатил подъём (молчаливый EXIT=0 скрывал это и от автоматики).
-    _lim_applied=$( { tc filter show dev "$TUN" 2>/dev/null
-                      tc filter show dev "$IFB_MIX" 2>/dev/null
-                      tc filter show dev "$IFB_OUT" 2>/dev/null
-                      tc filter show dev "$IFB_IN" 2>/dev/null
-                    } | grep -c 'filter' )
+    # Рев-76: считаем именно применённые в этом прогоне фильтры (total − сбои),
+    # а не все строки `tc filter show` — иначе оставшиеся с прошлого up фильтры
+    # давали «успех» при полном провале текущего применения.
+    _lim_applied=$(( ${_TC_FILT_TOTAL:-0} - ${TC_FAIL_COUNT:-0} ))
+    [ "$_lim_applied" -lt 0 ] 2>/dev/null && _lim_applied=0
     if [ "$TC_FAIL_COUNT" -gt 0 ] && [ "${_lim_applied:-0}" -eq 0 ]; then
       echo "❌ Лимиты скорости НЕ применены (сбоев tc: $TC_FAIL_COUNT, ни одного фильтра не встало) — шейпинг не действует" >&2
       UP_FAIL=$(( ${UP_FAIL:-0} + 1 ))
@@ -7332,7 +7515,13 @@ fi
 # Миграция дофиксового формата .thr (3 поля, без pref; фикс аудита-5x5 +
 # регресс): уникальные prefs (5+idx) — общий «|5» коллайдил между наборами
 mkdir -p "${SCRIPT_DIR%/}/.data/quota" 2>/dev/null || true
-awk -F'|' 'NF==3 {print $0 "|" (5+NR)} NF>3 {print}' "${SCRIPT_DIR%/}/.data/quota/${TUN_SAFE}.thr" > "${SCRIPT_DIR%/}/.data/quota/${TUN_SAFE}.thr.mig" 2>/dev/null && mv -f "${SCRIPT_DIR%/}/.data/quota/${TUN_SAFE}.thr.mig" "${SCRIPT_DIR%/}/.data/quota/${TUN_SAFE}.thr"
+# Рев-76: миграция только при существующем .thr (как в cron-копии). Иначе awk
+# падал на отсутствующем файле, «&&» не срабатывал, и в .data/quota после
+# КАЖДОГО up оставался пустой <tun>.thr.mig.
+if [ -f "${SCRIPT_DIR%/}/.data/quota/${TUN_SAFE}.thr" ]; then
+  awk -F'|' 'NF==3 {print $0 "|" (5+NR)} NF>3 {print}' "${SCRIPT_DIR%/}/.data/quota/${TUN_SAFE}.thr" > "${SCRIPT_DIR%/}/.data/quota/${TUN_SAFE}.thr.mig" 2>/dev/null && mv -f "${SCRIPT_DIR%/}/.data/quota/${TUN_SAFE}.thr.mig" "${SCRIPT_DIR%/}/.data/quota/${TUN_SAFE}.thr"
+fi
+rm -f "${SCRIPT_DIR%/}/.data/quota/${TUN_SAFE}.thr.mig" 2>/dev/null || true
 true
 # Зачистка устаревших throttle-записей (наборы вне текущих квот: правило
 # удалено/конфиг изменён; up без down иначе держал бы их классы и фильтры).
@@ -7598,6 +7787,8 @@ done
 for warp in "${!ALL_WARP_INTERFACES[@]}"; do
   echo "🛑 Остановка WARP-туннеля: $warp"
   WARP_REF_FILE="$STATE_BASE_DIR/warp/${warp}.ref"
+  # Рев-76: маркер «этот туннель инкрементировал ref» (см. up.sh).
+  WARP_MARK_FILE="$STATE_BASE_DIR/warp/${warp}.${TUN_SAFE}.mark"
 
   # ПРЯМАЯ ПРОВЕРКА: запущен ли интерфейс реально
   WARP_RUNNING=0
@@ -7607,7 +7798,11 @@ for warp in "${!ALL_WARP_INTERFACES[@]}"; do
 
   # Проверяем .ref файл: атомарный get+dec (баг 1.7 — раньше get и dec были раздельными, гонка)
   WARP_STOPPED_OK=1
-  if [ -f "$WARP_REF_FILE" ]; then
+  if [ -f "$WARP_REF_FILE" ] && [ ! -f "$WARP_MARK_FILE" ]; then
+    # Рев-76: .ref есть, но этот туннель его не инкрементировал (старая версия
+    # или ref принадлежит другому туннелю) — чужой счётчик не уменьшаем.
+    echo "⚠️  WARP $warp: .ref есть, но маркер этого туннеля отсутствует — ref не уменьшаю"
+  elif [ -f "$WARP_REF_FILE" ]; then
     ref_info=$(atomic_ref_update "$WARP_REF_FILE" "get_dec")
     ref_count="${ref_info%%:*}"
     new_count="${ref_info##*:}"
@@ -7639,13 +7834,22 @@ sed -i "/^${TABLE_ID}[[:space:]]\+${_warp_re}$/d" /etc/iproute2/rt_tables 2>/dev
         fi
 
         rm -f "$WARP_REF_FILE"
+        rm -f "$WARP_MARK_FILE" 2>/dev/null || true
+      else
+        # Рев-76: остановка не удалась — туннель ещё жив. Возвращаем ref=1 и
+        # оставляем маркер, иначе на диске «0 при работающем WARP», а следующий
+        # down уходил в отрицательный счётчик.
+        atomic_ref_update "$WARP_REF_FILE" "set" "1" >/dev/null 2>&1 || true
+        echo "↩️  WARP $warp: ref восстановлен в 1 (остановка не удалась)"
       fi
     else
       # Счётчик уменьшен, таблица остаётся для других
       echo "📋 WARP $warp используется другими туннелями (ref=$ref_count → $new_count)"
+      rm -f "$WARP_MARK_FILE" 2>/dev/null || true
     fi
   else
     # .ref нет — проверяем запущен ли WARP и закрываем если да
+    rm -f "$WARP_MARK_FILE" 2>/dev/null || true
     STOPPED_WARP_ZERO_REFS["$warp"]=1
     if [ "$WARP_RUNNING" -eq 1 ]; then
       echo "⚠️  WARP $warp запущен но .ref не найден — очистка..."
@@ -11406,10 +11610,14 @@ def _file_lock(path: pathlib.Path):
         # Хэндл lock-файла обязан жить всё время блокировки (закрываем в finally)
         _fh = open(str(path) + ".lock", "a+", encoding="utf-8")  # pragma: no cover  # noqa: SIM115 — хэндл живёт всё время блокировки
         fcntl.flock(_fh.fileno(), fcntl.LOCK_EX)  # pragma: no cover
-    except Exception:
+    except ImportError:
+        pass  # вне Linux — ожидаемо; остаётся mtime-защита (_atomic_rmw)
+    except Exception as _le:  # EINTR/ENOLCK/ENOSPC и т.п. — не молчим
         if _fh is not None:  # pragma: no cover — только при сбое fcntl/open
             _fh.close()  # pragma: no cover
         _fh = None
+        logger.warning("⚠  Блокировка %s.lock недоступна (%s) — защита только по mtime, "
+                       "параллельные -a/-u/-d могут конфликтовать", path.name, _le)
     try:
         yield
     finally:
@@ -12095,8 +12303,28 @@ def _select_endpoint_from_api_result(result: dict) -> object | None:
     return None
 
 
+def _warp_reg_delete(api: str, reg_id, token, proxies) -> None:
+    """Best-effort отзыв регистрации Cloudflare WARP.
+
+    Рев-76: при сбое генерации после POST/PATCH регистрация оставалась висеть
+    (Cloudflare копил мусорные устройства). Ошибку удаления не считаем фатальной.
+    """
+    if not reg_id or not token:
+        return
+    try:
+        requests.delete(
+            f"{api}/reg/{reg_id}",
+            headers={"authorization": f"Bearer {token}"},
+            timeout=10,
+            proxies=proxies,
+        )
+    except Exception as e:  # noqa: BLE001 — уборка не должна ломать генерацию
+        logger.debug("Не удалось удалить WARP-регистрацию %s: %s", reg_id, e)
+
+
 def generate_warp_config(tun_name: str, index: int, mtu: int, proxy: str = "", version: str = "AWG2.0", for_server: bool = True,
-                         verified_endpoints: list[str] | None = None) -> tuple[str, str]:
+                         verified_endpoints: list[str] | None = None,
+                         reg_state: dict | None = None) -> tuple[str, str]:
     """
     Генерация одного WARP-конфига (универсальная функция).
 
@@ -12136,6 +12364,10 @@ def generate_warp_config(tun_name: str, index: int, mtu: int, proxy: str = "", v
         token = res.get("token")
         if not reg_id or not token:
             raise RuntimeError("В ответе регистрации отсутствует id/token")
+        if reg_state is not None:
+            # Рев-76: отдаём вызывающему данные регистрации — при любом сбое
+            # ниже он отзовёт её (иначе регистрации копятся навсегда).
+            reg_state.update(api=api, reg_id=reg_id, token=token, proxies=proxies)
         resp2 = requests.patch(
             f"{api}/reg/{reg_id}",
             headers={**headers, "authorization": f"Bearer {token}"},
@@ -12156,7 +12388,14 @@ def generate_warp_config(tun_name: str, index: int, mtu: int, proxy: str = "", v
         # Пробрасываем наверх: generate_warp_configs обрабатывает 429 (rate-limit)
         raise
     except Exception as e:
-        raise RuntimeError(f"Ошибка WARP API: {e}") from None
+        _msg = f"Ошибка WARP API: {e}"
+        # Рев-76: отдельная подсказка для недоступного/заблокированного прокси
+        # (живой тест с Tor: SOCKS-соединение висит, а ошибка была невнятной).
+        if proxy and any(_k in str(e) for _k in
+                         ("SOCKS", "Proxy", "proxy", "Max retries", "ConnectTimeout")):
+            _msg += (" — прокси не пропускает запросы; проверьте, что он работает: "
+                     "curl --socks5-hostname <host:port> https://api.ipify.org")
+        raise RuntimeError(_msg) from None
 
     # Валидация ответа API: не создаём заведомо нерабочий конфиг
     if not peer_pub:
@@ -12268,6 +12507,10 @@ def _generate_warps(num_warps: int, make_one, parent_dir: pathlib.Path) -> list[
             except Exception as e:
                 logger.warning("⚠  Попытка генерации WARP %d не удалась: %s", attempt + 1, e)
                 last_error = str(e)
+                # Ошибка прокси не лечится повтором (Tor/SOCKS недоступен) —
+                # не тратим ещё 2×10 c на те же таймауты.
+                if "прокси не пропускает" in str(e):
+                    break
                 time.sleep(1 + attempt)
                 continue
         if not success:
@@ -12279,6 +12522,9 @@ def _generate_warps(num_warps: int, make_one, parent_dir: pathlib.Path) -> list[
                 except Exception:
                     pass
             if last_error:
+                # Не дублируем префикс: generate_warp_config уже добавляет его.
+                if last_error.startswith("Ошибка WARP API:"):
+                    raise RuntimeError(last_error)
                 raise RuntimeError(f"Ошибка WARP API: {last_error}")
             raise RuntimeError("WARP конфиги не сгенерированы")
     return created
@@ -12292,11 +12538,24 @@ def generate_warp_configs(tun_name: str, num_warps: int, mtu: int, proxy: str = 
     for_server=False → Клиентский WARP (без Table = off)
     """
     parent = pathlib.Path(g_main_config_fn).parent
+    # Рев-76: один список проверенных endpoint'ов на прогон (параметр существовал,
+    # но вызывающий его не передавал — каждый конфиг заново сканировал сеть).
+    _verified: list[str] = []
 
     def _make_one(i: int) -> str:
-        conf_text, fname = generate_warp_config(tun_name, i, mtu, proxy, version, for_server)
-        atomic_write_text(parent.joinpath(fname), conf_text)
-        return fname
+        # При сбое после успешной регистрации отзываем её (DELETE /reg).
+        _reg: dict = {}
+        try:
+            conf_text, fname = generate_warp_config(tun_name, i, mtu, proxy, version,
+                                                    for_server,
+                                                    verified_endpoints=_verified,
+                                                    reg_state=_reg)
+            atomic_write_text(parent.joinpath(fname), conf_text)
+            return fname
+        except Exception:
+            _warp_reg_delete(_reg.get("api", ""), _reg.get("reg_id"),
+                             _reg.get("token"), _reg.get("proxies"))
+            raise
 
     warp_configs = _generate_warps(num_warps, _make_one, parent)
     logger.info("✅ Сгенерировано WARP конфигов: %d", len(warp_configs))
@@ -13205,6 +13464,117 @@ def _create_scripts(up_path: pathlib.Path, down_path: pathlib.Path, params_path:
     os.chmod(str(down_path), 0o755)
 
 
+# ----------------- Перенос пользовательских параметров при перегенерации --make -----------------
+# Рев-73: обновление существующего конфига (--make) пересобирает файл параметров
+# из шаблона. Раньше из него переносились только WARP_LIST (отфильтрованный по
+# именам) и один rate из SUBNETS_LIMITS — остальные правки рук (пробросы, квоты,
+# DDoS, LAN_ALLOW, логирование) молча терялись, и после --make на сервере
+# переставали работать настроенные правила. Теперь перечисленные блоки и
+# скаляры переносятся ДОСЛОВНО из старого файла параметров.
+_PARAMS_CARRY_ARRAYS = (
+    "SUBNETS_LIMITS",
+    "WARP_LIST",
+    "LAN_ALLOW",
+    "PORT_FORWARDING_RULES",
+    "PORT_FORWARDING_DDOS",
+    "TRAFFIC_QUOTAS",
+)
+_PARAMS_CARRY_SCALARS = ("BRIDGE", "QUOTA_TIMEZONE", "UPLOG", "DOWNLOG", "TESTLOG")
+
+
+def _find_params_block(text: str, name: str) -> tuple[int, int] | None:
+    """Границы присваивания `NAME=(...)` в bash-файле (позиции начало/конец).
+
+    Поддерживает многострочный стиль генератора (`NAME=(\\n...\\n)`) и
+    однострочный ручной (`NAME=("a" "b")`). Балансировка скобок внутри строк-
+    комментариев не делается: для многострочного вида ориентируемся на строку-
+    закрывашку `)`, для однострочного — на первую `)` в той же строке.
+    """
+    m = re.search(rf"(?m)^{re.escape(name)}=\(", text)
+    if not m:
+        return None
+    eol = text.find("\n", m.end())
+    line_rest = text[m.end(): eol if eol != -1 else len(text)]
+    if ")" in line_rest:  # однострочный вид
+        return m.start(), m.end() + line_rest.index(")") + 1
+    pos = (eol + 1) if eol != -1 else len(text)
+    while pos < len(text):
+        nl = text.find("\n", pos)
+        line_end = nl if nl != -1 else len(text)
+        if text[pos:line_end].strip() == ")":
+            return m.start(), (nl + 1) if nl != -1 else len(text)
+        pos = (nl + 1) if nl != -1 else len(text)
+    return None
+
+
+def _find_params_scalar(text: str, name: str) -> tuple[int, int] | None:
+    """Границы однострочного присваивания `NAME=...` (скаляры, флаги логов)."""
+    m = re.search(rf"(?m)^{re.escape(name)}=[^\n]*", text)
+    return (m.start(), m.end()) if m else None
+
+
+def _carry_over_params(old_text: str, new_text: str,
+                       keep_new_subnets: bool = False) -> tuple[str, list[str], list[str]]:
+    """Переносит пользовательские параметры из старого файла параметров в новый.
+
+    Возвращает (объединённый текст, перенесённые имена, неперенесённые имена).
+    `keep_new_subnets=True` — оставить SUBNETS_LIMITS из нового файла: так
+    явно заданный в CLI `--limit` важнее старого значения.
+    """
+    merged = new_text
+    carried: list[str] = []
+    skipped: list[str] = []
+    for name in _PARAMS_CARRY_ARRAYS:
+        if name == "SUBNETS_LIMITS" and keep_new_subnets:
+            skipped.append(name)
+            continue
+        src = _find_params_block(old_text or "", name)
+        if not src:
+            skipped.append(name)
+            continue
+        dst = _find_params_block(merged, name)
+        if not dst:
+            skipped.append(name)
+            continue
+        merged = merged[:dst[0]] + old_text[src[0]:src[1]] + merged[dst[1]:]
+        carried.append(name)
+    for name in _PARAMS_CARRY_SCALARS:
+        src = _find_params_scalar(old_text or "", name)
+        if not src:
+            skipped.append(name)
+            continue
+        dst = _find_params_scalar(merged, name)
+        if not dst:
+            skipped.append(name)
+            continue
+        merged = merged[:dst[0]] + old_text[src[0]:src[1]] + merged[dst[1]:]
+        carried.append(name)
+    return merged, carried, skipped
+
+
+def _warp_names_from_params(text: str) -> list[str]:
+    """Имена WARP-конфигов из `WARP_LIST` (без ручных форм `warp1=подсеть`)."""
+    names: list[str] = []
+    m = re.search(r'WARP_LIST=\((.*?)\)', text or "", re.DOTALL)
+    if not m:
+        return names
+    for line in m.group(1).splitlines():
+        v = line.strip().strip('"')
+        if v and '=' not in v and re.fullmatch(r'[A-Za-z0-9_.\-]{1,64}', v) \
+                and '..' not in v and v not in names:
+            names.append(v)
+    return names
+
+
+def _params_syntax_ok(path: pathlib.Path) -> bool:
+    """Проверка синтаксиса файла параметров через `bash -n` (если bash доступен)."""
+    bash = shutil.which("bash")
+    if not bash:
+        return True  # нет bash — не блокируем перенос, синтаксис проверит up.sh
+    rc, _out = exec_cmd([bash, "-n", str(path)])
+    return rc == 0
+
+
 # ----------------- Вспомогательные функции для handle_add/handle_confgen -----------------
 
 def _get_server_ip_info(srvcfg: str, net_ipv4, net_ipv6):
@@ -13227,9 +13597,15 @@ def _get_server_ip_info(srvcfg: str, net_ipv4, net_ipv6):
     # "10.1.0.1/24, fd00::1/104" и "fd00::1/104, 10.1.0.1/24" обрабатываются
     # одинаково (раньше при ручной перестановке падало: IPv6Address('10.1.0.1'))
     for line in server_addr.split('\n'):
-        if not line.strip().startswith('Address = '):
+        # Рев-76: принимаем и `Address = ...`, и `Address=...` (wg-quick
+        # допускает оба; раньше строка без пробелов игнорировалась, и IP
+        # сервера подменялся network-адресом → первый клиент получал адрес сервера).
+        _am = re.match(r'\s*Address\s*=\s*(.+)$', line)
+        if not _am:
             continue
-        for part in line.split('=')[1].split(','):
+        # рев-77: инлайн-комментарий «Address = 10.0.0.1/24 # хост» не должен
+        # ломать разбор (WGConfig такие снимает, а этот сканер — нет)
+        for part in _am.group(1).split('#', 1)[0].split(','):
             part = part.strip()
             if not part:
                 continue
@@ -13884,6 +14260,12 @@ def validate_awg_params(params: dict, source: str = "") -> list[str]:
         problems.append(
             f"ПРЕДУПРЕЖДЕНИЕ{where}: S1..S4 разные {s_values} при RandomTrailers = on — "
             f"измерено ~30% потерь (нужны одинаковые значения)")
+    # Рев-76: инвариант генератора S1+56≠S2 (длины initiation/response не должны
+    # совпадать) не проверялся — правленый конфиг с S2=S1+56 проходил валидацию.
+    if 'S1' in s_values and 'S2' in s_values and s_values['S1'] + 56 == s_values['S2']:
+        problems.append(
+            f"ОШИБКА{where}: S2 = S1+56 ({s_values['S1']}+56) — длины initiation и "
+            f"response совпадут, ядро может перепутать тип пакета")
 
     h_ranges = []
     for name in ('H1', 'H2', 'H3', 'H4'):
@@ -14323,6 +14705,23 @@ def handle_makecfg(opt) -> None:
             new_lines[_peer_pos:_peer_pos] = _ins
         cfg.lines = new_lines
 
+        # Рев-75: явно указанный --mtu при --make по существующему конфигу
+        # меняет MTU (раньше флаг молча игнорировался). Строка правится в
+        # [Interface]; если её нет — вставляется перед первым [Peer].
+        if getattr(opt, "_mtu_explicit", False):
+            _new_mtu = str(int(opt.mtu))
+            _mtu_set = False
+            for _i, _ln in enumerate(cfg.lines):
+                if re.match(r'^\s*MTU\s*=', _ln):
+                    cfg.lines[_i] = f"MTU = {_new_mtu}"
+                    _mtu_set = True
+                    break
+            if not _mtu_set:
+                _peer_pos = next((_k for _k, _ln in enumerate(cfg.lines)
+                                  if _ln.startswith('[Peer]')), len(cfg.lines))
+                cfg.lines.insert(_peer_pos, f"MTU = {_new_mtu}")
+            logger.info('🔧 MTU интерфейса установлен в %s (клиентам нужно -c)', _new_mtu)
+
         # Конфиг интерфейса — самое ценное (ключи, обф-параметры, порт): из кода
         # не воспроизводится, поэтому бэкапится при перегенерации.
         _ensure_file_unchanged(g_main_config_fn, _cfg_stat, "Конфиг интерфейса")
@@ -14388,6 +14787,40 @@ def handle_makecfg(opt) -> None:
                         _upd_opt.limit = int(_rates[-1])
             _create_scripts(_up_path, _down_path, _params_path, main_iface, tun_name, _upd_opt, srv_addr, _warp_cfgs)
             logger.info('🔄 up/down-скрипты перегенерированы')
+            # Рев-73: файл параметров только что пересобран из шаблона —
+            # возвращаем в него пользовательские массивы/настройки из старого
+            # файла (иначе после --make перестают работать пробросы, квоты,
+            # DDoS, LAN_ALLOW, настройки логирования).
+            if _old_params:
+                try:
+                    _new_params_text = _params_path.read_text(encoding='utf-8')
+                    _merged_text, _carried, _skipped = _carry_over_params(
+                        _old_params, _new_params_text,
+                        # Явный --limit важнее старого SUBNETS_LIMITS.
+                        keep_new_subnets=bool(getattr(opt, 'limit', 0)),
+                    )
+                    if _carried:
+                        _tmp_check = _params_path.parent / f".{_params_path.name}.mergecheck"
+                        try:
+                            atomic_write_text(_tmp_check, _merged_text)
+                            if _params_syntax_ok(_tmp_check):
+                                atomic_write_text(_params_path, _merged_text)
+                                os.chmod(str(_params_path), 0o755)
+                                logger.info('🔄 Параметры перенесены из старого файла: %s',
+                                            ', '.join(_carried))
+                            else:
+                                logger.warning('⚠  Перенос параметров не применён: итоговый '
+                                               'файл не проходит bash -n (старый в %s.bak)',
+                                               _params_path.name)
+                        finally:
+                            with contextlib.suppress(OSError):
+                                _tmp_check.unlink()
+                    if _skipped:
+                        logger.info('ℹ️  Не перенесено (нет в старом файле): %s',
+                                    ', '.join(_skipped))
+                except Exception as _pe:
+                    logger.warning("⚠  Не удалось перенести старые параметры (%s) — "
+                                   "проверьте %s.bak", _pe, _params_path.name)
         except Exception as _se:
             logger.warning("⚠  Не удалось перегенерировать скрипты: %s", _se)
         return
@@ -14563,12 +14996,15 @@ def handle_add(opt) -> None:
     peer_final = WGConfig(str(g_main_config_fn)).peer[c_name]
     logger.info('👤 Создан пользователь "%s". IP=%s PersistentKeepalive=%s',
                 c_name, peer_final['AllowedIPs'], peer_final['PersistentKeepalive'])
+    return c_name
 
 
 def handle_update(opt) -> None:
     _require_server_config(opt)
     srv_path = pathlib.Path(g_main_config_fn)
     p_name = opt.update
+    # Каноническое (как в конфиге) имя пира — нужно для предупреждения ниже.
+    _actual_name = {"value": p_name}
 
     def _make_update() -> str:
         cfg = WGConfig(str(g_main_config_fn))
@@ -14576,6 +15012,7 @@ def handle_update(opt) -> None:
         actual_name = next((n for n in cfg.peer if n.lower() == p_name.lower()), None)
         if actual_name is None:
             raise RuntimeError(f'Клиент "{p_name}" не найден')
+        _actual_name["value"] = actual_name
         logger.info('🔄 Сброс ключей для "%s"...', actual_name)
         priv_key, pub_key = gen_pair_keys()
         psk = gen_preshared_key()
@@ -14602,22 +15039,16 @@ def handle_update(opt) -> None:
     _backup_file(srv_path, suffix=".bak-update")
     _atomic_rmw(srv_path, _make_update)
 
-    # Рев-60: ключи в серверном конфиге обновлены, но клиентский .conf оставался
-    # со СТАРЫМ приватником — клиент молча переставал подключаться (живой прогон
-    # 2026-10-22: в серверном конфиге NewPK, в клиентском прежний PrivateKey).
-    # README обещает «пересоздать данные подключения», поэтому перегенерируем
-    # конфиг ЭТОГО клиента (без уборки чужих артефактов).
-    try:
-        opt.confgen = True
-        opt.qrcode = False
-        opt.zip = False
-        opt.only = getattr(opt, "update", "") or ""
-        opt._no_sweep = True
-        handle_confgen(opt)
-        logger.info('📄 Конфиг клиента "%s" перегенерирован с новыми ключами', opt.update)
-    except Exception as e:
-        logger.warning('⚠  Ключи сброшены, но конфиг клиента "%s" не перегенерирован: %s — '
-                       'выполните `-c -o %s` вручную', opt.update, e, opt.update)
+    # Рев-74 (решение владельца): `-u` — это ТОЛЬКО сброс ключей на сервере.
+    # Клиентские конфиги он не генерирует и не перезаписывает: прежняя рев-60
+    # перегенерировала .conf автоматически, из-за чего `-u` смешивал две операции
+    # и перетирал пользовательские opt (-c/-q/-z/-o). Раздача нового конфига —
+    # отдельный шаг `-c -o <имя>` (или `-c`), как и для -a/-d.
+    if not (getattr(opt, "confgen", False) or getattr(opt, "qrcode", False)
+            or getattr(opt, "zip", False)):
+        logger.info('🔑 Ключи "%s" сброшены — перегенерируйте клиентский конфиг: -c -o %s',
+                    _actual_name["value"], _actual_name["value"])
+    return _actual_name["value"]
 
 
 def handle_delete(opt) -> None:
@@ -14625,11 +15056,14 @@ def handle_delete(opt) -> None:
     srv_path = pathlib.Path(g_main_config_fn)
     p_name = opt.delete
 
+    _actual_name = {"value": p_name}
+
     def _make_delete() -> str:
         cfg = WGConfig(str(g_main_config_fn))
         actual_name = next((n for n in cfg.peer if n.lower() == p_name.lower()), None)
         if actual_name is None:
             raise RuntimeError(f'Клиент "{p_name}" не найден')
+        _actual_name["value"] = actual_name
         logger.info('🗑️  Удаление пользователя "%s"...', actual_name)
         ipaddr = cfg.del_client(actual_name)
         logger.info('✅ Удалён "%s". Освобождён IP=%s', actual_name, ipaddr)
@@ -14639,34 +15073,12 @@ def handle_delete(opt) -> None:
     # PresharedKey, восстановить клиента после этого нечем.
     _backup_file(srv_path, suffix=".bak-delete")
     _atomic_rmw(srv_path, _make_delete)
-
-    # Рев-59: артефакты удалённого клиента (conf/png/zip) просто удаляем.
-    # Бекапить их незачем: приватник и PSK этого клиента сохранены в серверном
-    # `.bak-delete` (создан выше), поэтому клиента можно вернуть через `-c`.
-    # Рев-47 складывал их в `.bak` — это давало мусор `bob.conf.bak`/`bob.zip.bak`,
-    # причём `bob.zip` с приватником оставался «видимым» архивом.
-    _removed_artifacts = 0
-    _failed_artifacts = 0
-    _art_suffixes = _client_artifact_suffixes()
-    for _f in list(g_conf_dir.glob(f"{p_name}*")):
-        if _f.suffix not in ('.conf', '.png', '.zip'):
-            continue
-        # строгая якорная семантика (общий хелпер): «c1» не трогает «c10All.conf»
-        if not _client_artifact_matches(_f.name, p_name, _art_suffixes):
-            continue
-        try:
-            _f.unlink()
-            _removed_artifacts += 1
-        except Exception as e:
-            _failed_artifacts += 1
-            logger.debug('Не удалось удалить артефакт %s: %s', _f.name, e)
-    if _removed_artifacts:
-        logger.info('🧹 Артефакты клиента "%s" удалены: %d', p_name, _removed_artifacts)
-    if _failed_artifacts:
-        # Содержимое этих файлов включает приватный ключ удалённого клиента —
-        # молча оставить их на месте нельзя (считалось бы, что клиент удалён).
-        logger.warning('⚠  Не удалось удалить артефакты клиента "%s": %d файл(ов) остались '
-                       '(в них приватный ключ — уберите вручную)', p_name, _failed_artifacts)
+    # Рев-75: `-d` сам по себе трогает только серверный конфиг. Артефакты
+    # клиента (conf/qr/zip) удаляются лишь по явным флагам `-c/-q/-z`
+    # (это делает main через _delete_client_artifacts), как и у `-a`/`-u`.
+    logger.info('🗑️  Клиент "%s" удалён из серверного конфига (артефакты не тронуты)',
+                _actual_name["value"])
+    return _actual_name["value"]
 
 
 def handle_warp_gen(opt) -> list[str]:
@@ -14696,28 +15108,40 @@ def handle_warp_gen(opt) -> list[str]:
     logger.info("🌀 Генерация %d WARP конфигов (версия: %s)...", num_warps, awg_version)
 
     def _warp_standalone_one(i: int) -> str:
-        conf_text, _ = generate_warp_config(
-            tun_name="",  # Без префикса интерфейса
-            index=i,
-            mtu=opt.mtu,
-            proxy=opt.proxy if hasattr(opt, 'proxy') else "",
-            version=awg_version,
-            for_server=False,  # Клиентский WARP (без Table = off)
-            verified_endpoints=verified_endpoints,
-        )
-        name = f"warp{i}.conf"
-        atomic_write_text(warp_dir.joinpath(name), conf_text)
-        return name
+        # Рев-76: при сбое после регистрации отзываем её (DELETE /reg).
+        _reg: dict = {}
+        try:
+            conf_text, _ = generate_warp_config(
+                tun_name="",  # Без префикса интерфейса
+                index=i,
+                mtu=opt.mtu,
+                proxy=opt.proxy if hasattr(opt, 'proxy') else "",
+                version=awg_version,
+                for_server=False,  # Клиентский WARP (без Table = off)
+                verified_endpoints=verified_endpoints,
+                reg_state=_reg,
+            )
+            name = f"warp{i}.conf"
+            atomic_write_text(warp_dir.joinpath(name), conf_text)
+            return name
+        except Exception:
+            _warp_reg_delete(_reg.get("api", ""), _reg.get("reg_id"),
+                             _reg.get("token"), _reg.get("proxies"))
+            raise
 
     warp_configs = _generate_warps(num_warps, _warp_standalone_one, warp_dir)
     logger.info("✅ Сгенерировано WARP конфигов: %d", len(warp_configs))
     return [str(warp_dir.joinpath(n)) for n in warp_configs]
 
 
-def handle_confgen(opt) -> set[str]:
+def handle_confgen(opt, clean_before: bool = True) -> set[str]:
     """
     Генерирует конфиги.
     Возвращает множество имен (например {'All', 'Tg'}), для которых нужно сгенерировать QR.
+
+    clean_before=False — не вычищать conf/ перед генерацией. Нужно для scoped-режима
+    (-a/-u с -c/-q/-z): там чистится только сам клиент, чужие артефакты трогать нельзя
+    (живой тест 27.11.2026: `-u bob -c -z` сносил только что созданные файлы alice).
     """
     if g_main_config_fn is None:
         get_main_config_path(check=True, override=opt.server_cfg)
@@ -14833,7 +15257,8 @@ def handle_confgen(opt) -> set[str]:
         endpoints = [{"host": raw_srv_addr, "port": default_port, "label": ""}]
 
     single_endpoint = len(endpoints) == 1
-    psk_added = False
+    # Рев-76: флаг «не удалось сохранить PSK хотя бы одному пиру».
+    _psk_fail = False
 
     # Параметры сервера (S1, S2, S3, S4, H1-H4) одинаковы для всех клиентов — читаем один раз
     server_params = _get_server_params(g_main_config_fn.read_text(encoding='utf-8'), server_protocol)
@@ -14847,9 +15272,10 @@ def handle_confgen(opt) -> set[str]:
     # клиентские .conf и QR .png терялись безвозвратно).
     # (фикс аудита-D2: раньше удаление было первым, сбой генерации оставлял
     # пустой conf/ — конфиги с PrivateKey терялись безвозвратно).
-    # Рев-60: из `-u` (перегенерация конфига ОДНОГО клиента) эту чистку не
-    # запускаем — иначе `-u c1` удаляет свежие конфиги остальных клиентов.
-    if not getattr(opt, "_no_sweep", False):
+    # Рев-76: общий предсвип можно отключить (clean_before=False) — так делает
+    # scoped-режим -a/-u с -c/-q/-z; точечную очистку там выполняет main
+    # (_clean_client_artifacts), чужие файлы не трогаются.
+    if clean_before:
         for ext in ("conf", "png"):
             for fn in glob.glob(str(g_conf_dir.joinpath(f"*.{ext}"))):
                 if ext == "conf" and fn.endswith(g_main_config_fn.name):
@@ -14883,10 +15309,13 @@ def handle_confgen(opt) -> set[str]:
             try:
                 _ensure_file_unchanged(g_main_config_fn, _cfg_stat, "Серверный конфиг")
                 cfg.save()
-                psk_added = False
+                # Рев-76: обновляем снимок stat после сохранения — иначе у ВТОРОГО
+                # пира без PSK проверка «файл не менялся» падала (inode/mtime уже
+                # другие), PSK оставался только в памяти и в клиентском .conf.
+                _cfg_stat = g_main_config_fn.stat()
             except Exception as e:
+                _psk_fail = True
                 logger.warning("⚠  Не удалось сохранить PresharedKey в серверном конфиге: %s", e)
-            psk_added = True
 
         # Инициализируем random уникальным seed для каждого клиента
         # time.time_ns() ^ os.getpid() ^ hash(peer_name) = уникальный seed даже для пакетной генерации
@@ -14992,13 +15421,13 @@ def handle_confgen(opt) -> set[str]:
                 logger.warning('⚠  Для клиента "%s" не записан ни один конфиг — в архив не попадёт',
                                peer_name)
 
-    if psk_added:
-        try:
-            _ensure_file_unchanged(g_main_config_fn, _cfg_stat, "Серверный конфиг")
-            cfg.save()
-        except Exception as e:
-            logger.warning("⚠  Не удалось сохранить server config после добавления PresharedKey: %s", e)
-    
+    if _psk_fail:
+        # PSK уже сохранён всем, кому удалось; повторный общий save здесь был
+        # бессмысленным и падал по той же причине (устаревший stat) — убран.
+        logger.warning("⚠  Часть PresharedKey не сохранена в серверном конфиге — "
+                       "повторите -c: клиентские файлы могут содержать PSK, "
+                       "которого нет на сервере")
+
     return qr_enabled_names
 
 
@@ -15154,18 +15583,46 @@ def _walk_file_dir() -> list[tuple[str, bool]]:
     return entries
 
 
+def _zip_types_for(want_conf: bool, want_qr: bool) -> tuple[str, ...]:
+    """Рев-74: состав архива по флагам: -c → conf, -q → png.
+
+    Только `-z` (без -c/-q) сохраняет прежнее поведение — conf + png.
+    """
+    if not want_conf and not want_qr:
+        return ("conf", "png")
+    types: list[str] = []
+    if want_conf:
+        types.append("conf")
+    if want_qr:
+        types.append("png")
+    return tuple(types)
+
+
+def _zip_includes_files(want_conf: bool, want_qr: bool) -> bool:
+    """Рев-74: содержимое `file/` кладётся в архив только при «чистом» `-z`.
+
+    Если указаны `-c` и/или `-q`, архив содержит ровно эти типы и без `file/`.
+    """
+    return not (want_conf or want_qr)
+
+
 def zip_client_files(client_name: str, base_dir: pathlib.Path | None = None,
-                     file_dir_entries: list[tuple[str, bool]] | None = None) -> None:
+                     file_dir_entries: list[tuple[str, bool]] | None = None,
+                     include: tuple[str, ...] = ("conf", "png"),
+                     include_files: bool = True) -> None:
     if base_dir is None:
         base_dir = g_conf_dir
     zip_filename = base_dir.joinpath(f"{client_name}.zip")
+    # Рев-74: какие типы файлов класть в архив (см. _zip_types_for).
+    _ext = "|".join(re.escape(e) for e in include) or "(?!)"
     
     suffixes = []
     if g_allowedips_config_fn.exists():
         try:
             ips_dict, _ = parse_allowedips_config(g_allowedips_config_fn.read_text('utf-8'))
             suffixes = list(ips_dict.keys())
-        except Exception: pass
+        except Exception as _e:  # рев-77: не молчим — фолбэк по префиксу имеет смысл только с предупреждением
+            logger.warning("⚠  %s: не удалось разобрать _allowedips.config (%s)", client_name, _e)
 
     # Рев-72: метки из _endpoint.config входят в ИМЯ файла ({client}{ip_list}{label}),
     # поэтому их обязательно учитывать при отборе файлов в архив.
@@ -15195,22 +15652,29 @@ def zip_client_files(client_name: str, base_dir: pathlib.Path | None = None,
             _lbl = "|".join(re.escape(_l) for _l in sorted(labels, key=len, reverse=True))
         # имя файла = клиент + имя AllowedIPs + метка endpoint (в любых сочетаниях)
         if _sfx and _lbl:
-            _alts.append(rf'^{_cn}(?:{_sfx})(?:{_lbl})\.(conf|png)$')
+            _alts.append(rf'^{_cn}(?:{_sfx})(?:{_lbl})\.(?:{_ext})$')
         if _sfx:
-            _alts.append(rf'^{_cn}(?:{_sfx})\.(conf|png)$')
+            _alts.append(rf'^{_cn}(?:{_sfx})\.(?:{_ext})$')
         if _lbl:
-            _alts.append(rf'^{_cn}(?:{_lbl})\.(conf|png)$')
-        _alts.append(rf'^{_cn}\.(conf|png)$')
+            _alts.append(rf'^{_cn}(?:{_lbl})\.(?:{_ext})$')
+        _alts.append(rf'^{_cn}\.(?:{_ext})$')
         if not suffixes:
             # Рев-70/71: нет _allowedips.config — фолбэк по префиксу, но без цифры
             # сразу после имени (клиент «2» не должен забрать файлы клиента «20»).
             logger.warning("⚠  %s: не найден/пуст _allowedips.config — суффиксы AllowedIPs "
                            "неизвестны, собираю архив по префиксу имени клиента", zip_filename.name)
-            _alts.append(rf'^{_cn}(?![0-9]).{{1,64}}\.(conf|png)$')
+            # Рев-76: прежний жадный `.{1,64}` захватывал чужой конфиг
+            # (`bobbyAll.conf` в bob.zip, `20All.conf` в 2.zip). Теперь фолбэк
+            # принимает только «суффиксоподобный» остаток: начинается с заглавной
+            # или не-буквы (All/DsYt/1), либо содержит разделитель (my-suffix).
+            # Чисто строчное продолжение имени (bobby от bob) и цифры после
+            # имени (20 от 2) отбрасываются.
+            _alts.append(rf'^{_cn}(?![a-z0-9]).{{1,64}}\.(?:{_ext})$')
+            _alts.append(rf'^{_cn}.{{0,64}}[-_.].{{0,64}}\.(?:{_ext})$')
     else:
         # Точное имя файла (имя + расширение), без префиксного матча: иначе
         # «warp1.zip» забирал бы warp10..warp19.conf (фикс аудита-T7).
-        _alts.append(rf'^{_cn}\.(conf|png)$')
+        _alts.append(rf'^{_cn}\.(?:{_ext})$')
     pattern_str = "|".join(_alts)
 
     pattern_file = re.compile(pattern_str)
@@ -15224,21 +15688,27 @@ def zip_client_files(client_name: str, base_dir: pathlib.Path | None = None,
 
         # Рев-22: file_dir_entries передаётся из zip_all (один обход на все
         # архивы); при прямом вызове — свой обход (совместимость).
-        if file_dir_entries is None:
-            file_dir_entries = _walk_file_dir()
-        for arcname, is_dir in file_dir_entries:
-            if is_dir:
-                try:
-                    zinfo = zipfile.ZipInfo(arcname)
-                    zipf.writestr(zinfo, "")
-                except Exception:
-                    pass
-            else:
-                full_path = g_file_dir.joinpath(arcname)
-                try:
-                    zipf.write(str(full_path), arcname=arcname)
-                except Exception as e:
-                    logger.warning("⚠  Не удалось добавить %s в %s: %s", full_path, zip_filename, e)
+        # Рев-74: при -c/-q содержимое file/ в архив не кладётся.
+        if include_files:
+            if file_dir_entries is None:
+                file_dir_entries = _walk_file_dir()
+            for arcname, is_dir in file_dir_entries:
+                if is_dir:
+                    try:
+                        zinfo = zipfile.ZipInfo(arcname)
+                        zipf.writestr(zinfo, "")
+                    except Exception as _e:  # noqa: BLE001
+                        # рев-77: потеря записи-каталога косметична (файлы в него
+                        # кладутся отдельно), но молчать не стоит.
+                        logger.debug("ZIP %s: запись каталога %s не добавлена: %s",
+                                     zip_filename.name, arcname, _e)
+                else:
+                    full_path = g_file_dir.joinpath(arcname)
+                    try:
+                        zipf.write(str(full_path), arcname=arcname)
+                    except Exception as e:
+                        logger.warning("⚠  Не удалось добавить %s в %s: %s",
+                                       full_path, zip_filename, e)
 
     # Рев-70: пустой архив — это всегда ошибка конфигурации, а не норма.
     try:
@@ -15255,17 +15725,21 @@ def zip_client_files(client_name: str, base_dir: pathlib.Path | None = None,
     _chmod_owner_only(zip_filename, "ZIP-архив")
 
 
-def zip_all(warp_configs: list[str] | None = None) -> None:
+def zip_all(warp_configs: list[str] | None = None,
+            include: tuple[str, ...] = ("conf", "png"),
+            include_files: bool = True) -> None:
     logger.info('📦 Упаковка конфигов в ZIP...')
     names = list(dict.fromkeys(clients_for_zip))
     # Рев-22: один обход file-каталога на весь пакет архивов (было: на каждый).
-    entries = _walk_file_dir()
+    entries = _walk_file_dir() if include_files else []
     for name in names:
-        zip_client_files(name, file_dir_entries=entries)
+        zip_client_files(name, file_dir_entries=entries, include=include,
+                         include_files=include_files)
     if warp_configs:
         for cp in warp_configs:
             p = pathlib.Path(cp)
-            zip_client_files(p.stem, base_dir=p.parent, file_dir_entries=entries)
+            zip_client_files(p.stem, base_dir=p.parent, file_dir_entries=entries,
+                             include=include, include_files=include_files)
 
 
 def _client_artifact_suffixes() -> list[str]:
@@ -15275,23 +15749,99 @@ def _client_artifact_suffixes() -> list[str]:
             _ips, _ = parse_allowedips_config(g_allowedips_config_fn.read_text('utf-8'))
             if _ips:
                 return list(_ips.keys())
-        except Exception:
-            pass
+        except Exception as _e:  # noqa: BLE001
+            # Рев-77: молчаливый фоллбэк ['All'] значим: при битом конфиге
+            # `-d bob` не узнает про bobDsYt.conf и оставит его с приватником.
+            logger.warning("⚠  Не удалось разобрать %s (%s) — суффиксы артефактов "
+                           "считаются только ['All']; файлы с иными суффиксами "
+                           "могут не попасть в очистку", g_allowedips_config_fn.name, _e)
     return ['All']
 
 
-def _client_artifact_matches(fname: str, name: str, suffixes: list[str]) -> bool:
-    """Строгая принадлежность файла клиенту: `{имя}{суффикс}.(conf|png)` или `{имя}.zip`.
+def _endpoint_labels() -> list[str]:
+    """Метки endpoint'ов из `_endpoint.config` (для имён `{клиент}{набор}{метка}`)."""
+    labels: list[str] = []
+    try:
+        if g_endpoint_config_fn.exists():
+            for _ep in parse_endpoints_config(g_endpoint_config_fn.read_text('utf-8'), '0'):
+                _lbl = str(_ep.get('label') or '').strip()
+                if _lbl and _lbl not in labels:
+                    labels.append(_lbl)
+    except Exception:  # noqa: BLE001 — метки не должны ронять обработку
+        labels = []
+    return labels
+
+
+def _client_artifact_matches(fname: str, name: str, suffixes: list[str],
+                             labels: list[str] | None = None) -> bool:
+    """Строгая принадлежность файла клиенту: `{имя}[набор][метка].(conf|png)` или `{имя}.zip`.
 
     Рев-47: префиксное сравнение («bob» ловит «bobby») недопустимо — оно уводило
     в .bak артефакты ЧУЖОГО клиента.
+    Рев-75: учитываются метки endpoint'ов и числовые индексы endpoint'ов
+    (`aliceAllDE.conf`, `aliceAll1.conf`) — раньше такие файлы считались «чужими»
+    и удалялись свипом `-c -o`, хотя только что были сгенерированы.
     """
     if fname == f"{name}.zip":
         return True
-    if not suffixes:
+    m = re.match(rf'^{re.escape(name)}(.*)\.(?:conf|png)$', fname)
+    if not m:
         return False
-    pat = rf'^{re.escape(name)}(?:{"|".join(re.escape(x) for x in suffixes)})\.(?:conf|png)$'
-    return re.match(pat, fname) is not None
+    rem = m.group(1)
+    if rem == "":
+        return True
+    for _s in (suffixes or []):
+        if rem == _s:
+            return True
+        for _l in (labels or []):
+            if rem == _s + _l:
+                return True
+        if re.fullmatch(re.escape(_s) + r'\d{1,4}', rem):
+            return True
+    for _l in (labels or []):
+        if rem == _l:
+            return True
+    return re.fullmatch(r'\d{1,4}', rem) is not None
+
+
+def _client_artifact_type(fname: str) -> str | None:
+    """Тип артефакта по расширению: conf/qr (png)/zip."""
+    if fname.endswith(".zip"):
+        return "zip"
+    if fname.endswith(".conf"):
+        return "conf"
+    if fname.endswith(".png"):
+        return "qr"
+    return None
+
+
+def _delete_client_artifacts(client: str, types: set[str]) -> tuple[int, int]:
+    """Удаляет артефакты клиента указанных типов (conf/qr/zip). Возвращает (удалено, ошибок)."""
+    removed = failed = 0
+    if not g_conf_dir.exists():
+        return 0, 0
+    suffixes = _client_artifact_suffixes()
+    labels = _endpoint_labels()
+    for _f in sorted(g_conf_dir.iterdir()):
+        if not _f.is_file():
+            continue
+        _kind = _client_artifact_type(_f.name)
+        if _kind is None or _kind not in types:
+            continue
+        if not _client_artifact_matches(_f.name, client, suffixes, labels):
+            continue
+        try:
+            _f.unlink()
+            removed += 1
+        except OSError as e:
+            failed += 1
+            logger.debug('Не удалось удалить артефакт %s: %s', _f.name, e)
+    return removed, failed
+
+
+def _clean_client_artifacts(client: str, keep: set[str]) -> tuple[int, int]:
+    """Удаляет у клиента всё, кроме типов из `keep` (свип только для одного клиента)."""
+    return _delete_client_artifacts(client, {"conf", "qr", "zip"} - set(keep))
 
 
 def clean_confdir_types(keep_conf: bool = False, keep_qr: bool = False, keep_zip: bool = False,
@@ -15307,10 +15857,13 @@ def clean_confdir_types(keep_conf: bool = False, keep_qr: bool = False, keep_zip
     # только {имя}{суффикс}.conf|png (суффиксы из _allowedips); для zip —
     # точное равенство имени (см. ниже).
     # Рев-47: матчер вынесен в общий хелпер (используется и при удалении клиента)
+    # Рев-75: + метки endpoint'ов, иначе `-c -o alice` при нескольких endpoint'ах
+    # удалял только что созданные `aliceAllDE.conf`/`aliceAll1.conf`.
     _suf = _client_artifact_suffixes() if allowed_names else []
+    _lbls = _endpoint_labels() if allowed_names else []
 
     def _belongs(fname: str, name: str) -> bool:
-        return _client_artifact_matches(fname, name, _suf)
+        return _client_artifact_matches(fname, name, _suf, _lbls)
 
     for f in os.listdir(g_conf_dir):
         if allowed_names and not any(_belongs(f, name) for name in allowed_names):
@@ -15366,7 +15919,9 @@ parser.add_argument("-l", "--limit", type=int, default=0, help="Limit (Mbit)")
 parser.add_argument("-f", "--iface", default="", help="Сетевой интерфейс (например ens3)")
 parser.add_argument("-v", "--version", type=str, default="AWG3.1", choices=["WG", "AWG", "AWG1.0", "AWG1.5", "AWG2.0", "AWG3.0", "AWG3.1"], help="Версия протокола")
 parser.add_argument("--make", dest="makecfg", default="", help="Создать серверный конфиг")
-parser.add_argument("--mtu", type=int, default=1400, help="MTU")
+parser.add_argument("--mtu", type=int, default=1400,
+                    help="MTU (по умолчанию 1400; при --make по существующему конфигу "
+                         "явно указанный --mtu меняет MTU в нём)")
 parser.add_argument("--warp", type=int, default=0, help="WARP конфиги")
 parser.add_argument("--proxy", default="", help="Proxy сервер для WARP API (например http://proxy:8080, socks5://127.0.0.1:9050, или 'tor')")
 # При импорте модуля НЕ читаем sys.argv (баг 2.3): только дефолты.
@@ -15527,17 +16082,83 @@ def _handle_reload(override: str | None = None) -> None:
     _up_path = g_main_config_fn.parent / f"{tun}up.sh"
     _down_path = g_main_config_fn.parent / f"{tun}down.sh"
     _params_path = g_main_config_fn.parent / f"{tun}.sh"
-    try:
-        atomic_write_text(_up_path, up_script_template_warp)
-        atomic_write_text(_down_path, down_script_template_warp)
-        os.chmod(str(_up_path), 0o755)
-        os.chmod(str(_down_path), 0o755)
-        logger.info("🔄 up/down-скрипты пересобраны: %s, %s", _up_path.name, _down_path.name)
-        if not _params_path.exists():
+    _old_params = ""
+    if _params_path.exists():
+        try:
+            _old_params = _params_path.read_text(encoding='utf-8')
+        except OSError as e:
+            logger.warning("⚠  Не удалось прочитать %s: %s", _params_path.name, e)
+    if not _old_params:
+        # Параметров нет — можно пересобрать только up/down (создать params
+        # без данных о сервере нельзя: это делает --make).
+        try:
+            atomic_write_text(_up_path, up_script_template_warp)
+            atomic_write_text(_down_path, down_script_template_warp)
+            os.chmod(str(_up_path), 0o755)
+            os.chmod(str(_down_path), 0o755)
             logger.warning("⚠  Файл параметров %s отсутствует — up/down пересобраны, но "
                            "интерфейсу нужен и он (создаётся через --make)", _params_path.name)
-    except OSError as e:
-        logger.warning("⚠  Не удалось пересобрать up/down-скрипты: %s", e)
+        except OSError as e:
+            logger.warning("⚠  Не удалось пересобрать up/down-скрипты: %s", e)
+    else:
+        # Рев-75: -r обновляет и params (helpers из текущего генератора), но
+        # переносит ВСЕ пользовательские блоки из старого файла. При любом сбое
+        # старый params возвращается на место — данные не теряются.
+        try:
+            # Читаем Address/ListenPort регулярками, а не через WGConfig:
+            # reload должен переживать нестандартный/неполный конфиг (раньше
+            # WGConfig падал «Не найдена секция Interface» и скрипты не
+            # пересобирались вовсе).
+            _conf_text = g_main_config_fn.read_text(encoding='utf-8', errors='ignore')
+            _m_addr = re.search(r'(?m)^\s*Address\s*=\s*(.+)$', _conf_text)
+            _srv_addr = _m_addr.group(1).strip() if _m_addr else ''
+            _m_lp = re.search(r'(?m)^\s*ListenPort\s*=\s*(\d+)\s*$', _conf_text)
+            _port = (int(_m_lp.group(1))
+                     if _m_lp and 1 <= int(_m_lp.group(1)) <= 65535
+                     else int(getattr(opt, "port", 4455)))
+            _m = re.search(r'(?m)^IFACE="([^"]*)"', _old_params)
+            _main_iface = (getattr(opt, "iface", "") or (_m.group(1) if _m else "")
+                           or get_main_iface() or "net0")
+            _limit = 0
+            _m2 = re.search(r'SUBNETS_LIMITS=\((.*?)\)', _old_params, re.DOTALL)
+            if _m2:
+                _rates = re.findall(r':(\d+)"', _m2.group(1))
+                if _rates:
+                    _limit = int(_rates[-1])
+            # Рев-76: -r перезаписывает up/down — делаем .bak, как --make
+            # (иначе ручные правки скриптов терялись безвозвратно).
+            _backup_file(_up_path, '.bak')
+            _backup_file(_down_path, '.bak')
+            _create_scripts(_up_path, _down_path, _params_path, _main_iface, tun,
+                            types.SimpleNamespace(port=_port, limit=_limit),
+                            _srv_addr, _warp_names_from_params(_old_params))
+            _new_params = _params_path.read_text(encoding='utf-8')
+            _merged, _carried, _skipped = _carry_over_params(_old_params, _new_params)
+            _tmp_check = _params_path.parent / f".{_params_path.name}.reload"
+            try:
+                atomic_write_text(_tmp_check, _merged)
+                if _params_syntax_ok(_tmp_check):
+                    atomic_write_text(_params_path, _merged)
+                    os.chmod(str(_params_path), 0o755)
+                    logger.info("🔄 up/down пересобраны, параметры обновлены и перенесены: %s",
+                                ", ".join(_carried))
+                else:
+                    atomic_write_text(_params_path, _old_params)
+                    os.chmod(str(_params_path), 0o755)
+                    logger.warning("⚠  Обновление %s отменено: объединённый файл не проходит "
+                                   "bash -n (старые параметры сохранены)", _params_path.name)
+            finally:
+                with contextlib.suppress(OSError):
+                    _tmp_check.unlink()
+        except Exception as e:
+            # Откат: возвращаем ровно тот текст, что был до -r.
+            try:
+                atomic_write_text(_params_path, _old_params)
+                os.chmod(str(_params_path), 0o755)
+            except OSError:
+                pass
+            logger.warning("⚠  Не удалось обновить скрипты/параметры (%s) — "
+                           "%s оставлен без изменений", e, _params_path.name)
 
     # Если интерфейс не запущен — предупреждаем и выходим ДО syncconf
     # (иначе awg syncconf падает с неоднозначной ошибкой)
@@ -15612,7 +16233,11 @@ def _remove_files_by_suffix(directory: pathlib.Path, suffixes: tuple[str, ...]) 
 def main() -> None:
     # Реальный разбор аргументов CLI (при импорте модуля — только дефолты)
     global opt
+    # Рев-75: отличаем «--mtu не задан» (дефолт 1400) от «--mtu задан явно» —
+    # только во втором случае --make по существующему конфигу меняет MTU.
+    _mtu_in_argv = any(a == "--mtu" or a.startswith("--mtu=") for a in sys.argv[1:])
     opt = parser.parse_args()
+    opt._mtu_explicit = _mtu_in_argv
     opt.proxy = normalize_proxy(opt.proxy)
 
     # Проверка на Windows
@@ -15678,9 +16303,11 @@ def main() -> None:
                 warp_configs=warp_configs,
             )
 
-        # ZIP для WARP через общий механизм
+        # ZIP для WARP через общий механизм (состав — по флагам -c/-q)
         if want_zip:
-            zip_all(warp_configs=warp_configs)
+            zip_all(warp_configs=warp_configs,
+                    include=_zip_types_for(want_conf, want_qr),
+                    include_files=_zip_includes_files(want_conf, want_qr))
 
         # Очистка лишних файлов после генерации (для WARP своя логика)
         warp_dir = SCRIPT_DIR.joinpath("WARP")
@@ -15711,58 +16338,103 @@ def main() -> None:
         get_main_config_path(check=True, override=opt.server_cfg)
 
     actions_done = False
+    action_client = None
     if opt.addcl:
-        handle_add(opt)
+        action_client = handle_add(opt)
         actions_done = True
     if opt.update:
-        handle_update(opt)
+        action_client = handle_update(opt)
         actions_done = True
     if opt.delete:
-        handle_delete(opt)
+        action_client = handle_delete(opt)
         actions_done = True
+
+    if actions_done:
+        logger.warning('ℹ️  Изменения записаны в серверный конфиг — примените их к интерфейсу: '
+                       '-r (без разрыва) или перезапуск')
+
+    # Рев-75: -d + флаги = удалить артефакты ЭТОГО клиента выбранных типов
+    # (-c → .conf, -q → .png, -z → .zip). Без флагов -d файлы не трогает.
+    if actions_done and opt.delete:
+        _types = {_n for _n, _f in (("conf", want_conf), ("qr", want_qr), ("zip", want_zip)) if _f}
+        if _types:
+            _removed, _failed = _delete_client_artifacts(action_client, _types)
+            logger.info('🧹 Артефакты "%s" (%s): удалено %d', action_client,
+                        ", ".join(sorted(_types)), _removed)
+            if _failed:
+                logger.warning('⚠  Не удалось удалить %d артефакт(ов) "%s" '
+                               '(в них приватный ключ — уберите вручную)',
+                               _failed, action_client)
+        else:
+            logger.info('ℹ️  Артефакты "%s" оставлены (укажите -c/-q/-z, чтобы удалить)',
+                        action_client)
+        return
+
     # Фикс аудита: после -a/-u/-d не делаем return сразу — если запрошены
     # -c/-q/-z, продолжаем генерацию (раньше `-a bob -c` молча не генерировал).
     if actions_done and not (need_conf or need_qr or want_zip):
         return
+    # Рев-75: при -a/-u с -c/-q/-z работаем ТОЛЬКО с этим клиентом и не трогаем
+    # артефакты остальных (вместо глобального свипа по conf/).
+    _scoped_client = action_client if (actions_done and not opt.delete) else None
+    _prev_only = getattr(opt, "only", "")
+    if _scoped_client:
+        opt.only = _scoped_client
 
     # Сначала генерируем конфиги (если нужно),
     # и получаем список имен для QR
     qr_filter = None
     if need_conf:
-        qr_filter = handle_confgen(opt)
+        qr_filter = handle_confgen(opt, clean_before=not bool(_scoped_client))
 
     # Фикс 16.09.2026: qr_ok=false (пустой фильтр «; qr» и т.п.) — QR не
     # сгенерирован, поэтому и клиентские .conf НЕ удаляются (см. clean ниже).
     qr_ok = False
     if need_qr:
         qr_ok = generate_qr_codes(qr_filter)
+        if not qr_ok:
+            logger.warning('⚠  QR не сгенерированы: в %s нет наборов AllowedIPs с флагом qr '
+                           '— архив с QR получится пустым', g_allowedips_config_fn.name)
 
     if want_zip:
-        zip_all()
+        # Рев-74: состав архива зависит от -c/-q.
+        # Только -z → conf+png+file/; -c и/или -q → ровно эти типы без file/.
+        zip_all(include=_zip_types_for(want_conf, want_qr),
+                include_files=_zip_includes_files(want_conf, want_qr))
 
     # Очистка конфиг-каталога производится ТОЛЬКО при активных флагах
     # генерации (аудит-20: запуск без флагов удалял все клиентские файлы).
     if want_conf or want_zip or (want_qr and qr_ok):
+        if _scoped_client:
+            # Рев-75: уборка только у клиента, с которым работали (-a/-u).
+            _keep = {_n for _n, _f in (("conf", want_conf), ("qr", want_qr),
+                                       ("zip", want_zip)) if _f}
+            _removed, _failed = _clean_client_artifacts(_scoped_client, _keep)
+            if _removed:
+                logger.info('🧹 Убрано устаревших артефактов "%s": %d', _scoped_client, _removed)
+            if _failed:
+                logger.warning('⚠  Не удалось удалить %d артефакт(ов) "%s"',
+                               _failed, _scoped_client)
+            opt.only = _prev_only
+            logger.info('✅ Готово')
+            return
         only_list = get_only_list()
         allowed_names = None
         if only_list:
             allowed_names = clients_for_zip if clients_for_zip else only_list
 
-        # Рев-60: при перегенерации из `-u` уборку чужих артефактов не запускаем —
-        # иначе `-u c1` снёс бы свежие конфиги остальных клиентов.
-        if not getattr(opt, "_no_sweep", False):
-            clean_confdir_types(
-                # Ожидаемое поведение: клиентские .conf используются для QR/ZIP и
-                # затем УДАЛЯЮТСЯ (остаются только png/zip); .conf остаются лишь
-                # при -c. Серверный конфиг защищён отдельно (clean исключает его
-                # по имени). Безопасность: clean выполняется только ПОСЛЕ успешной
-                # генерации QR/zip — при сбое исключение прерывает поток раньше,
-                # и свежие .conf сохраняются (не теряются с PrivateKey).
-                keep_conf=want_conf,
-                keep_qr=want_qr,
-                keep_zip=want_zip,
-                allowed_names=allowed_names
-            )
+        clean_confdir_types(
+            # Ожидаемое поведение: клиентские .conf используются для QR/ZIP и
+            # затем УДАЛЯЮТСЯ (остаются только png/zip); .conf остаются лишь
+            # при -c. Серверный конфиг защищён отдельно (clean исключает его
+            # по имени). Безопасность: clean выполняется только ПОСЛЕ успешной
+            # генерации QR/zip — при сбое исключение прерывает поток раньше,
+            # и свежие .conf сохраняются (не теряются с PrivateKey).
+            keep_conf=want_conf,
+            keep_qr=want_qr,
+            keep_zip=want_zip,
+            allowed_names=allowed_names
+        )
     logger.info('✅ Готово')
 
 
