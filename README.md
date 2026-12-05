@@ -10,7 +10,7 @@ apt update -y && apt full-upgrade -y && reboot
 apt update -y && apt upgrade -y && apt install curl sudo ufw btop tmux nano ssh unzip xz-utils -y
 ```
 
-После установка самой AmnezaiWG:
+После установка самой AmneziaWG:
 ```sh
 bash <(curl -sSL https://raw.githubusercontent.com/ShiffGray/awg-create/refs/heads/main/AmneziaWG.sh) -k
 ```
