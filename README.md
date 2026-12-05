@@ -6,7 +6,11 @@ apt update && apt full-upgrade -y && reboot
 Это обновит ядро и установит актуальные заголовки (linux-headers),
 необходимые для сборки модуля AmneziaWG (DKMS).
 
-После:
+После установка самой AmnezaiWG:
+```sh
+bash <(curl -sSL https://raw.githubusercontent.com/ShiffGray/awg-create/refs/heads/main/AmneziaWG.sh) -k
+```
+И всех необходимых зависимостей вместе с самой главной утилитой:
 ```sh
 bash <(curl -sSL https://raw.githubusercontent.com/ShiffGray/awg-create/refs/heads/main/awgcreate.sh)
 ```
