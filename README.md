@@ -3,6 +3,10 @@
 ```sh
 apt update -y && apt full-upgrade -y && reboot
 ```
+Поставить базовые утилиты:
+```sh
+apt update -y && apt upgrade -y && apt install curl sudo ufw btop tmux nano ssh unzip xz-utils -y
+```
 Это обновит ядро и установит актуальные заголовки (linux-headers),
 необходимые для сборки модуля AmneziaWG (DKMS).
 
