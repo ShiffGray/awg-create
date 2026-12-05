@@ -1,7 +1,7 @@
 # INSTAL
 Рекомендую перед установкой выполнить полное обновление системы и перезагрузиться:
 ```sh
-apt update && apt full-upgrade -y && reboot
+apt update -y && apt full-upgrade -y && reboot
 ```
 Это обновит ядро и установит актуальные заголовки (linux-headers),
 необходимые для сборки модуля AmneziaWG (DKMS).
