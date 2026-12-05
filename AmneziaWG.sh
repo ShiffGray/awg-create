@@ -1,7 +1,7 @@
 #!/bin/bash
 #
-# AmneziaWG Installer v6.6
-# Ubuntu 20.04-26.04 | Debian 11-13
+# AmneziaWG Installer v6.7
+# Ubuntu 20.04+ | Debian 11+
 # Режимы: --go/-g (go из исходников), --kernel/-k (dkms), без флага (meta-пакет)
 # Чистый код с учётом всех ошибок
 #
@@ -11,6 +11,10 @@ set -e
 # Неинтерактивный режим (сразу в начало!)
 export DEBIAN_FRONTEND=noninteractive
 export DEBCONF_NONINTERACTIVE_SEEN=true
+
+# Файл os-release вынесен в переменную: позволяет прогнать проверку версий на
+# симуляции нового дистрибутива (тест подставляет свой файл).
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 # Режим установки: go | kernel | default
 INSTALL_MODE="default"
@@ -71,14 +75,16 @@ check_root() {
 
 # Определение и проверка ОС
 check_os() {
-    if [ ! -f /etc/os-release ]; then
+    if [ ! -f "$OS_RELEASE_FILE" ]; then
         log_error "$MSG_NO_OS"
         exit 1
     fi
 
-    . /etc/os-release
+    # shellcheck disable=SC1090  # путь в переменной: так версии тестируются на симуляции
+    . "$OS_RELEASE_FILE"
     OS_ID="$ID"
     OS_VERSION="$VERSION_ID"
+    OS_CODENAME="${VERSION_CODENAME:-}"
 
     log_info "$MSG_DETECTED" "$NAME $VERSION"
 
@@ -104,22 +110,55 @@ check_os() {
     fi
 }
 
-# Кодовое имя репозитория
+# Есть ли у Amnezia PPA ветка с таким кодовым именем.
+ppa_suite_available() {
+    curl -fsSL --max-time 20 "https://ppa.launchpadcontent.net/amnezia/ppa/ubuntu/dists/$1/Release" \
+        -o /dev/null 2>/dev/null
+}
+
+# Кодовое имя репозитория Amnezia.
+# Ветку не угадываем: проверяем реальное наличие в PPA, родное имя — первым,
+# дальше ближайшие известные. Так новые Ubuntu работают без правок скрипта.
 get_codename() {
+    local cands=() c
     if [ "$OS_ID" = "ubuntu" ]; then
+        # Родная ветка первой (если Amnezia её уже публикует — возьмём именно её)
+        if [ -n "${OS_CODENAME:-}" ]; then
+            cands+=("$OS_CODENAME")
+        fi
         case "$OS_VERSION" in
-            20.04) echo "focal" ;;
-            22.04) echo "jammy" ;;
-            24.04) echo "noble" ;;
-            24.10) echo "oracular" ;;
-            25.04) echo "plucky" ;;
-            25.10|26.04) echo "noble" ;;
-            *) echo "focal" ;;
+            20.04) cands+=(focal) ;;
+            22.04) cands+=(jammy) ;;
+            24.04) cands+=(noble) ;;
+            24.10) cands+=(oracular) ;;
+            25.04) cands+=(plucky) ;;
+            25.10) cands+=(plucky noble) ;;   # questing у Amnezia нет
+            26.04) cands+=(resolute noble) ;;
+            *)
+                log_warning "$MSG_UBU_UNKNOWN" "$OS_VERSION"
+                cands+=(resolute noble focal)
+                ;;
         esac
     else
-        # Debian всегда использует focal репозиторий (официально от Amnezia)
-        echo "focal"
+        # Debian: официальная схема Amnezia — сборки из focal-ветки PPA.
+        case "$OS_VERSION" in
+            1[4-9]|[2-9][0-9])
+                log_warning "$MSG_DEB_PPA_NOTE" "$OS_VERSION"
+                ;;
+        esac
+        cands+=(focal)
     fi
+    for c in ${cands[@]+"${cands[@]}"}; do
+        if [ -z "$c" ]; then
+            continue
+        fi
+        if ppa_suite_available "$c"; then
+            echo "$c"
+            return 0
+        fi
+    done
+    log_error "$MSG_PPA_NO_SUITE"
+    return 1
 }
 
 # ─── Отключение systemd-resolved ───────────────────
@@ -170,12 +209,47 @@ purge_resolvconf() {
 }
 
 # ─── Разблокировка dpkg ────────────────────────────
+# Блокировки держим массивом: так их можно безопасно подменить в тестах
+# и не забыть ни одну при удалении.
+DPKG_LOCKS=(
+    /var/lib/dpkg/lock-frontend
+    /var/lib/dpkg/lock
+    /var/cache/apt/archives/lock
+)
+
 unlock_dpkg() {
-    rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock 2>/dev/null || true
-    dpkg --configure -a 2>/dev/null || {
-        apt-get remove -y --purge amneziawg amneziawg-dkms 2>/dev/null || true
-        dpkg --configure -a 2>/dev/null || true
-    }
+    # Если apt/dpkg РЕАЛЬНО работает — удалять его блокировки нельзя:
+    # это ломает базу пакетов, а не «разблокирует» её. Честно останавливаемся.
+    if command -v pgrep >/dev/null 2>&1; then
+        if pgrep -x apt >/dev/null 2>&1 || pgrep -x apt-get >/dev/null 2>&1 \
+           || pgrep -x dpkg >/dev/null 2>&1 || pgrep -x unattended-upgr >/dev/null 2>&1; then
+            log_error "$MSG_DPKG_BUSY"
+            return 1
+        fi
+    fi
+    rm -f "${DPKG_LOCKS[@]}" 2>/dev/null || true
+    if dpkg --configure -a 2>/dev/null; then
+        return 0
+    fi
+    # Восстановление: чистим ТОЛЬКО пакеты в сломанном состоянии (iF/iU/iW/iT).
+    # Правильно установленные не трогаем никогда — иначе установщик мог снести
+    # рабочий AmneziaWG «на всякий случай» и оставить систему без VPN.
+    log_warning "$MSG_DPKG_FIXING"
+    local _p _st _bad=()
+    for _p in amneziawg amneziawg-dkms; do
+        _st=$(dpkg-query -W -f='${db:Status-Abbrev}' "$_p" 2>/dev/null | cut -c1-2)
+        case "$_st" in
+            iF|iU|iW|iT) _bad+=("$_p") ;;
+        esac
+    done
+    if [ ${#_bad[@]} -gt 0 ]; then
+        log_warning "$MSG_DPKG_PURGE_BROKEN" " ${_bad[*]}"
+        apt-get remove -y --purge "${_bad[@]}" 2>/dev/null || true
+    else
+        log_warning "$MSG_DPKG_BROKEN_MANUAL"
+    fi
+    dpkg --configure -a 2>/dev/null || true
+    return 0
 }
 
 # ─── Подготовка модулей ядра ───────────────────────
@@ -409,7 +483,8 @@ get_active_interfaces() {
     # Вывод имеет вид: "interface: <name>"
     while IFS= read -r line; do
         if [[ "$line" == interface:* ]]; then
-            local name=$(echo "$line" | awk '{print $2}')
+            local name
+            name=$(echo "$line" | awk '{print $2}')
             if [ -n "$name" ]; then
                 ifaces+=("$name")
             fi
@@ -655,8 +730,8 @@ check_kernel_headers() {
         return 0
     fi
     log_info "$MSG_HEADERS_INSTALLING"
-    apt-get install -y linux-headers-$(uname -r) 2>/dev/null || {
-        apt-get install -y pve-headers-$(uname -r) 2>/dev/null || {
+    apt-get install -y "linux-headers-$(uname -r)" 2>/dev/null || {
+        apt-get install -y "pve-headers-$(uname -r)" 2>/dev/null || {
             log_warning "$MSG_HEADERS_FAIL"
             log_warning "$MSG_HEADERS_HINT1" "$(uname -r)"
             log_warning "$MSG_HEADERS_HINT2"
@@ -902,8 +977,8 @@ main() {
 
     echo
     echo -e "${GREEN}╔══════════════════════════════════╗${NC}"
-    echo -e "${GREEN}║   AmneziaWG Installer v6.6       ║${NC}"
-    echo -e "${GREEN}║   Ubuntu 20-26 | Debian 11-13    ║${NC}"
+    echo -e "${GREEN}║   AmneziaWG Installer v6.7       ║${NC}"
+    echo -e "${GREEN}║   Ubuntu 20.04+ | Debian 11+     ║${NC}"
     echo -e "${GREEN}║   + disable systemd-resolved     ║${NC}"
     echo -e "${GREEN}╚══════════════════════════════════╝${NC}"
     printf "    %s: ${INSTALL_MODE}\n" "$MSG_MODE"
@@ -913,13 +988,13 @@ main() {
     check_os
 
     local codename
-    codename=$(get_codename)
+    codename=$(get_codename) || exit 1
 
     # Порядок ВАЖЕН!
     disable_systemd_resolved
     purge_resolvconf
     setup_dns              # 1. DNS (ДО install_deps — systemd-resolved уже отключён)
-    unlock_dpkg
+    unlock_dpkg || exit 1   # apt/dpkg занят → дальше идти нельзя
     install_deps           # 2. apt update + зависимости (kmod, lsmod, git, make)
     setup_kernel_modules   # 3. ПОДГОТОВКА МОДУЛЕЙ ЯДРА (ifb для лимитов) — после kmod
     install_resolvconf     # 4. openresolv/resolvconf
@@ -959,6 +1034,9 @@ init_lang() {
         MSG_DEB11_REQ="Требуется Debian 11+ или Ubuntu 20.04+"
         MSG_UBU_UNSUP="Ubuntu %s не поддерживается (ядро < 5.6)"
         MSG_UBU20_REQ="Требуется Ubuntu 20.04+"
+        MSG_UBU_UNKNOWN="Ubuntu %s нет в таблице версий — беру последнюю известную ветку Amnezia PPA"
+        MSG_DEB_PPA_NOTE="Debian %s: Amnezia собирает пакеты из focal-ветки PPA; совместимость с этой версией Debian зависит от пакетов AmneziaWG и ядра"
+        MSG_PPA_NO_SUITE="Amnezia PPA не публикует ни одной подходящей ветки — установка невозможна"
         MSG_DISABLE_RESOLVED="Отключаем systemd-resolved..."
         MSG_RESOLVED_DISABLED="systemd-resolved отключён"
         MSG_PURGE_RESOLVCONF="Очистка resolvconf заглушек..."
@@ -966,6 +1044,10 @@ init_lang() {
         MSG_RM_BROKEN_SYMLINK="Удаление битого симлинка: %s"
         MSG_RM_RESOLVCONF_PKG="Удаляем пакет resolvconf..."
         MSG_PURGE_DONE="Очистка завершена"
+        MSG_DPKG_BUSY="apt/dpkg сейчас выполняется — блокировки не трогаю. Дождитесь завершения и запустите установку снова"
+        MSG_DPKG_FIXING="dpkg --configure -a не завершился — пробую восстановление"
+        MSG_DPKG_PURGE_BROKEN="Удаляю ТОЛЬКО сломанные пакеты:%s"
+        MSG_DPKG_BROKEN_MANUAL="dpkg не восстановился, но пакеты amneziawg в нормальном состоянии — очистку не выполняю (вручную: apt-get -f install)"
         MSG_CHECK_MODULES="Проверка модулей ядра..."
         MSG_LOAD_IFB="Загрузка модуля ifb (для лимитов скорости)..."
         MSG_IFB_LOADED="Модуль ifb загружен"
@@ -1083,6 +1165,9 @@ init_lang() {
         MSG_DEB11_REQ="Debian 11+ or Ubuntu 20.04+ required"
         MSG_UBU_UNSUP="Ubuntu %s is not supported (kernel < 5.6)"
         MSG_UBU20_REQ="Ubuntu 20.04+ required"
+        MSG_UBU_UNKNOWN="Ubuntu %s is not in the version table — using the newest known Amnezia PPA suite"
+        MSG_DEB_PPA_NOTE="Debian %s: Amnezia ships packages from the focal PPA suite; compatibility with this Debian version depends on AmneziaWG packages and kernel"
+        MSG_PPA_NO_SUITE="Amnezia PPA does not publish any suitable suite — cannot install"
         MSG_DISABLE_RESOLVED="Disabling systemd-resolved..."
         MSG_RESOLVED_DISABLED="systemd-resolved disabled"
         MSG_PURGE_RESOLVCONF="Cleaning resolvconf stubs..."
@@ -1090,6 +1175,10 @@ init_lang() {
         MSG_RM_BROKEN_SYMLINK="Removing broken symlink: %s"
         MSG_RM_RESOLVCONF_PKG="Removing resolvconf package..."
         MSG_PURGE_DONE="Cleanup complete"
+        MSG_DPKG_BUSY="apt/dpkg is running right now — not touching its locks. Wait for it to finish and run the installer again"
+        MSG_DPKG_FIXING="dpkg --configure -a did not complete — trying recovery"
+        MSG_DPKG_PURGE_BROKEN="Removing ONLY broken packages:%s"
+        MSG_DPKG_BROKEN_MANUAL="dpkg did not recover, but amneziawg packages are in a good state — not purging them (manual: apt-get -f install)"
         MSG_CHECK_MODULES="Checking kernel modules..."
         MSG_LOAD_IFB="Loading ifb module (for speed limits)..."
         MSG_IFB_LOADED="ifb module loaded"
