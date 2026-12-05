@@ -13,8 +13,35 @@ export DEBCONF_NONINTERACTIVE_SEEN=true
 # ─── Проверка root ─────────────────────────────────
 check_root() { if [ "$EUID" -ne 0 ]; then log_error "$MSG_ROOT_REQUIRED"; exit 1; fi; }
 
+# ─── Проверка: AmneziaWG уже установлен? ───────────
+# Если AmneziaWG уже стоит (kernel-модуль или go-бинарник), скрипт НЕ
+# переустанавливает и НЕ обновляет его: обновлением владелец управляет сам
+# через AmneziaWG.sh. Принудительно: FORCE_AMNEZIAWG=1 bash awgcreate.sh
+amneziawg_installed() {
+    command -v awg >/dev/null 2>&1 || return 1
+    # kernel-реализация: модуль собран под текущее ядро, загружен или стоит dkms
+    if modinfo amneziawg >/dev/null 2>&1 \
+       || lsmod 2>/dev/null | grep -q '^amneziawg' \
+       || [ -d /sys/module/amneziawg ] \
+       || dpkg -l amneziawg-dkms 2>/dev/null | grep -q '^ii'; then
+        AMNEZIAWG_IMPL="kernel"
+        return 0
+    fi
+    # go-реализация
+    if command -v amneziawg-go >/dev/null 2>&1 || [ -x /usr/local/bin/amneziawg-go ]; then
+        AMNEZIAWG_IMPL="go"
+        return 0
+    fi
+    return 1
+}
+
 # ─── Установка AmneziaWG ───────────────────────────
 install_amneziawg() {
+    AMNEZIAWG_IMPL=""
+    if [ "${FORCE_AMNEZIAWG:-0}" != "1" ] && amneziawg_installed; then
+        log_info "$MSG_AMNEZIAWG_PRESENT" "$AMNEZIAWG_IMPL"
+        return 0
+    fi
     log_info "$MSG_INSTALL_AMNEZIAWG"
     bash <(curl -sSL https://raw.githubusercontent.com/ShiffGray/awg-create/refs/heads/main/AmneziaWG.sh) -k
 }
@@ -194,6 +221,7 @@ init_lang() {
     if [[ "$LANG" == ru_RU* ]]; then
         MSG_ROOT_REQUIRED="Требуется root (sudo)"
         MSG_INSTALL_AMNEZIAWG="Установка AmneziaWG (kernel-режим)..."
+        MSG_AMNEZIAWG_PRESENT="AmneziaWG уже установлен (%s) — установку/обновление пропускаю (обновить: запусти AmneziaWG.sh вручную)"
         MSG_INSTALL_GO="Установка Go (для Go-сайдкаров)..."
         MSG_GO_FOUND="Найден Go в /usr/local/go, используем его."
         MSG_GO_NOT_FOUND="Go не найден в системе."
@@ -217,6 +245,7 @@ init_lang() {
     else
         MSG_ROOT_REQUIRED="Root required (sudo)"
         MSG_INSTALL_AMNEZIAWG="Installing AmneziaWG (kernel mode)..."
+        MSG_AMNEZIAWG_PRESENT="AmneziaWG is already installed (%s) — skipping install/update (to update, run AmneziaWG.sh manually)"
         MSG_INSTALL_GO="Installing Go (for Go sidecars)..."
         MSG_GO_FOUND="Go found in /usr/local/go, using it."
         MSG_GO_NOT_FOUND="Go not found in the system."
