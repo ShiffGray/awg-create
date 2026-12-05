@@ -15,8 +15,8 @@ check_root() { if [ "$EUID" -ne 0 ]; then log_error "$MSG_ROOT_REQUIRED"; exit 1
 
 # ─── Установка AmneziaWG ───────────────────────────
 install_amneziawg() {
-#    log_info "$MSG_INSTALL_AMNEZIAWG"
-#    bash <(curl -sSL https://raw.githubusercontent.com/ShiffGray/awg-create/refs/heads/main/AmneziaWG.sh) -k
+    log_info "$MSG_INSTALL_AMNEZIAWG"
+    bash <(curl -sSL https://raw.githubusercontent.com/ShiffGray/awg-create/refs/heads/main/AmneziaWG.sh) -k
 }
 
 # ─── Установка Go (нужен для Go-сайдкаров на лету: awg-imitat, awg-probe) ──
