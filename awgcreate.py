@@ -9,7 +9,6 @@ import argparse
 import base64
 import contextlib
 import datetime
-import glob
 import hashlib
 import hmac
 import ipaddress
@@ -15275,13 +15274,31 @@ def handle_confgen(opt, clean_before: bool = True) -> set[str]:
     # Рев-76: общий предсвип можно отключить (clean_before=False) — так делает
     # scoped-режим -a/-u с -c/-q/-z; точечную очистку там выполняет main
     # (_clean_client_artifacts), чужие файлы не трогаются.
+    # Требование владельца (05.12.2026): ПОЛНАЯ генерация (-c/-q/-z без
+    # привязки к клиенту) полностью очищает conf/ — включая старые .zip,
+    # *.bak от прежних ревизий и любые посторонние файлы. Раньше вычищались
+    # только *.conf/*.png, и «сироты» удалённых клиентов/наборов оставались
+    # навсегда. Точечный режим (-a/-u + -c/-q/-z) сюда НЕ попадает
+    # (clean_before=False): там чужие файлы не трогаются.
+    # Единственное исключение — серверный конфиг, если он лежит в conf/.
     if clean_before:
-        for ext in ("conf", "png"):
-            for fn in glob.glob(str(g_conf_dir.joinpath(f"*.{ext}"))):
-                if ext == "conf" and fn.endswith(g_main_config_fn.name):
-                    continue
-                with contextlib.suppress(Exception):
-                    os.remove(fn)
+        _protected = {g_main_config_fn.name} if g_main_config_fn is not None else set()
+        _wiped = 0
+        for _fn in os.listdir(g_conf_dir):
+            if _fn in _protected:
+                continue
+            _p = g_conf_dir.joinpath(_fn)
+            try:
+                if _p.is_dir() and not _p.is_symlink():
+                    shutil.rmtree(_p)
+                else:
+                    _p.unlink()
+                _wiped += 1
+            except Exception as _e:  # noqa: BLE001
+                logger.warning('⚠  Не удалось удалить %s из %s: %s', _fn, g_conf_dir, _e)
+        if _wiped:
+            logger.info('🧹 Каталог %s очищен перед полной генерацией: %d файл(ов)',
+                        g_conf_dir, _wiped)
 
     for peer_name, peer in peers:
         if 'Name' not in peer or 'PrivateKey' not in peer:
